@@ -538,6 +538,10 @@ function shrink(root) {
     el.style.fontSize = `${size * Math.max(ratio * 0.98, 0.72)}px`;
     if (ratio < 0.72) Object.assign(el.style, { whiteSpace: 'normal', overflowWrap: 'anywhere' });
   }
+  // Padding does not shrink with the text, so one pass can stop a few pixels short.
+  for (let pass = 0; pass < 4; pass++) {
+    for (const [el, ratio] of tight(long)) el.style.fontSize = `${parseFloat(getComputedStyle(el).fontSize) * ratio * 0.98}px`;
+  }
 }
 
 // ---------- Rendering ----------

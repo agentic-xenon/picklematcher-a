@@ -5,16 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Picklematcher</title>
   <meta name="description" content="Fair pickleball pairings for a group, in seconds.">
-  <meta name="theme-color" content="#0d3b2c">
+  <meta name="theme-color" content="#000000">
+  <link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <p id="warning" role="alert" hidden>This browser is not saving. Keep this tab open.</p>
   <div id="app"></div>
-  <dialog id="roster" aria-labelledby="roster-title"></dialog>
-  <div id="toast" role="status" hidden></div>
+  <dialog id="sheet" aria-labelledby="sheet-title"></dialog>
+  <dialog id="sign"></dialog>
+  <div id="probe" aria-hidden="true"><p>Text size</p><p>Text size</p></div>
+  <div id="live" role="status"></div>
   <noscript>Picklematcher needs JavaScript to make pairings.</noscript>
   <script type="module" src="app.js"></script>
 </body>

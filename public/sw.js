@@ -1,6 +1,6 @@
 // Network first so updates arrive; cache fallback so it works courtside with no signal.
-const CACHE = 'picklematcher-v1';
-const FILES = ['./', 'styles.css', 'app.js', 'engine.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
+const CACHE = 'picklematcher.design-a';
+const FILES = ['./', 'styles.css', 'app.js', 'engine.js', 'manifest.webmanifest', 'fonts/archivo-latin.woff2', 'fonts/archivo-latin-ext.woff2', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
@@ -9,7 +9,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('picklematcher-') && k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('picklematcher.design-a') && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });

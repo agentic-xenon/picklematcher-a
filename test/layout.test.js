@@ -40,16 +40,19 @@ function findProblems(width) {
   const root = document.querySelector('dialog[open]') ?? document.querySelector('#app');
   const name = (el) => `${el.tagName.toLowerCase()} "${(el.getAttribute('aria-label') ?? el.id) || el.textContent.trim().slice(0, 30)}"`;
   if (document.documentElement.scrollWidth > width) problems.push(`page is ${document.documentElement.scrollWidth}px wide`);
-  const els = [...root.querySelectorAll('button, input:not([type=radio]), select, textarea, summary, label, h1, h2, h3')].filter((el) => el.checkVisibility());
+  const els = [...root.querySelectorAll('button, input:not([type=radio]):not([type=checkbox]), .tile, [data-fit], select, textarea, summary, label, h1, h2, h3')].filter((el) => el.checkVisibility());
   const box = new Map(els.map((el) => [el, el.getBoundingClientRect()]));
   for (const el of els) {
     const { left, right } = box.get(el);
-    if (left < 7 || right > width - 7) problems.push(`${name(el)} is off the side`);
+    // Signs run to the very edge on purpose; their text is checked below.
+    const edge = el.closest('.stage, .history') || el.matches('.resume, .me') ? 0 : 7;
+    if (left < edge - .5 || right > width - edge + .5) problems.push(`${name(el)} is off the side`);
     // Name fields may scroll while typing; counters, buttons and headings must show in full.
-    if (el.matches('button, [type=number], h1, h2, h3, .modes label') && el.scrollWidth > el.clientWidth + 1) problems.push(`${name(el)} is cropped: needs ${el.scrollWidth}px, has ${el.clientWidth}px`);
+    if (el.matches('button, [type=number], h1, h2, h3, .tile, [data-fit], .seg label') && el.scrollWidth > el.clientWidth + 1) problems.push(`${name(el)} is cropped: needs ${el.scrollWidth}px, has ${el.clientWidth}px`);
+    if (el.matches('button') && (el.offsetWidth < 44 || el.offsetHeight < 44)) problems.push(`${name(el)} is a small target: ${el.offsetWidth} by ${el.offsetHeight}px`);
     if (el.matches('button, [type=number]') && el.scrollHeight > el.clientHeight + 1) problems.push(`${name(el)} is cropped: needs ${el.scrollHeight}px of height, has ${el.clientHeight}px`);
   }
-  const layer = (el) => el.closest('.bar, .foot, .start, .sheet-head'); // sticky bars cover content by design
+  const layer = (el) => el.closest('.top, .foot, .signfoot'); // sticky bars cover content by design
   els.forEach((a, i) => els.slice(i + 1).forEach((b) => {
     if (a.contains(b) || b.contains(a) || layer(a) !== layer(b)) return;
     const [p, q] = [box.get(a), box.get(b)];
@@ -83,27 +86,45 @@ test('narrow screens and large text', { concurrency: 4 }, async (t) => {
       await count('#players', 80);
       await check('setup, two digits');
       await count('#courts', 2);
-      await page.click('[data-act=roster]');
-      await page.click('summary');
+      await page.click('#app [data-act=players]');
+      await page.click('#d-paste summary');
       await check('names');
       await page.fill('#paste', 'Ana\nBen\nChristopher\nDominique\nAlexandra\nJo Anne\nGus\nHannah\nMaximilian\nFlo');
       await page.click('[data-act=paste]');
+      await page.click('#d-pairs summary');
       await page.selectOption('[name=a]', 'p1');
       await page.selectOption('[name=b]', 'p3');
       await page.click('[data-form=pair] button');
       await check('names filled in');
       await page.click('[data-act=close]');
       await page.click('[data-act=start]');
-      await page.waitForSelector('.court');
+      await page.waitForSelector('.dir');
       await page.click('[data-act=new]');
       for (const size of ['normal', 'large', 'xl']) {
+        await page.click('[data-act=organise]');
         await page.click(`[data-act=text][data-id=${size}]`);
-        await check(`round, ${size}`);
+        await check(`organise, ${size}`);
+        await page.click('[data-act=close]');
+        await check(`by name, ${size}`);
+        await page.click('[data-act=view]');
+        await check(`by court, ${size}`);
+        await page.click('[data-act=view]');
       }
-      await page.click('.tools [data-act=roster]');
+      await page.click('[aria-label^="Christopher, "]');
+      await page.waitForTimeout(300); // the sign grows into place
+      await check('sign');
+      await page.click('[data-act=closesign]');
+      await page.click('[data-act=organise]');
+      await page.click('#sheet [data-act=players]');
       await check('players in session');
-      await page.click('[data-act=close]');
-      await page.click('[data-act=home]');
+      await page.click('#sheet [data-act=organise]');
+      await page.click('#sheet [data-act=swap]');
+      await check('swapping');
+      await page.click('[data-act=cancel]');
+      await page.click('[data-act=prev]');
+      await check('finished round');
+      await page.click('[data-act=organise]');
+      await page.click('#sheet [data-act=home]');
       await page.waitForSelector('.resume');
       await check('setup with a session');
       await page.click('[data-act=history]');

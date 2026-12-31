@@ -8,7 +8,11 @@ Fair pickleball pairings for a group that has just turned up at the courts. Set 
 - Even turns: fewest games plays first, then longest wait
 - New partners first, then new opponents
 - Fixed pairs, late arrivals, early leavers, courts opening or closing mid-session
-- Reshuffle a round, or tap two players to swap them, with undo
+- A to Z board: every player finds their own name, court and partner, on one screen
+- Tap a name for a full-screen sign: court, partner, opponents
+- Landscape tablet shows names and courts together
+- Tick who is here from a saved list of names
+- Reshuffle a round, or swap two players, with undo
 - Reads rounds aloud, three text sizes, past sessions
 - Installable, and works offline after the first visit
 
@@ -31,6 +35,8 @@ The app has no dependencies and no build step. `playwright-core` is only used by
 - `public/engine.js`: pairing logic, pure functions, covered by `test/`
 - `public/app.js`: screens, state and events
 - `public/sw.js`: offline cache
+- `public/fonts/`: Archivo, self-hosted under the SIL Open Font License
+- `test/session.test.js`: plays through a session in Chrome
 - `test/layout.test.js`: checks every screen for cropped or overlapping controls on narrow screens and with enlarged text
 
 Everything is stored in the browser's `localStorage`. Nothing is sent to a server, so sessions do not sync between devices.

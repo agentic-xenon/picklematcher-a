@@ -1,4 +1,5 @@
-import { courtsInUse, generateRound, joinCredit, parseNames, perCourt, signature, swapPlayers, tally } from './engine.js';
+import { courtsInUse, generateRound, joinCredit, perCourt, signature, swapPlayers, tally } from './engine.js';
+import { compare, decode, namesFromFile, namesFromPaste, sameName } from './group.js';
 
 const KEY = 'picklematcher.design-a';
 const MODES = { doubles: 'Doubles', singles: 'Singles' };
@@ -7,6 +8,7 @@ const MAX_PLAYERS = 80;
 const MAX_COURTS = 20;
 const SIGN_SECONDS = 20; // a sign left open gives the board back to the next person
 const UNDO_SECONDS = 8;
+const RESUME_HOURS = 12; // after that, a session is found under Past sessions
 const $ = (sel, root = document) => root.querySelector(sel);
 const app = $('#app');
 const sheet = $('#sheet'); // the organiser's controls
@@ -24,20 +26,59 @@ let undo = null; // { label, run, fresh }
 let undoTimer;
 let signFor = null;
 let signTimer;
-let page = 'organise'; // what the sheet shows: organise | players
+let page = 'organise'; // what the sheet shows: organise | players | add | group | import
+let inside = false; // the page was opened from Organise, so it goes back there
+let notice = ''; // result of the last group change, shown on the group page
+let groupUndo = []; // { label, run, whole } for removals and replacements, newest last
 let sheetOpen = false;
 let order = []; // people in the sheet keep their places while names are typed
-let steppedDown = []; // named players marked away by the minus button
 let flip = false; // animate the court tiles on the next render
 
 function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY));
-    if (saved?.draft && Array.isArray(saved.sessions)) return saved;
+    if (saved?.draft && Array.isArray(saved.sessions)) return upgrade(saved);
   } catch { /* unreadable or blocked storage: start fresh */ }
-  const fresh = { draft: { mode: 'doubles', courts: 2, players: [], pairs: [] }, sessions: [], text: 'normal', view: 'names', autoRead: false, awake: false };
+  const fresh = { draft: { mode: 'doubles', courts: 2, players: [], pairs: [] }, sessions: [], version: 2, text: 'normal', view: 'names', autoRead: false, awake: false };
   for (let i = 0; i < 8; i++) addPlayer(fresh.draft);
   return fresh;
+}
+/**
+ * The draft is the next session being set up. Its named players are the saved
+ * group, and `active` is this week's tick. Guests are here for one session only.
+ * Before version 2 the draft could mix names and numbers: keep both, as group and guests.
+ */
+function upgrade(saved) {
+  if (saved.version) return saved;
+  if (saved.draft.players.some((p) => p.name.trim())) for (const p of saved.draft.players) if (!p.name.trim()) p.guest = true;
+  saved.version = 2;
+  return saved;
+}
+const group = () => store.draft.players.filter((p) => !p.guest && p.name.trim());
+const hasGroup = () => group().length > 0;
+
+/** Add names that are not there yet. Returns how many were new and how many were known. */
+function addToGroup(names) {
+  const d = store.draft;
+  if (!hasGroup()) Object.assign(d, { players: [], pairs: [] }); // numbered players make way for names
+  const { fresh, known } = compare(d.players.map((p) => p.name), names);
+  const room = MAX_PLAYERS - d.players.length;
+  for (const name of fresh.slice(0, room)) addPlayer(d, { name });
+  if (!d.players.length) useNumbers();
+  navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear the list by itself
+  return { added: Math.min(fresh.length, room), known, over: Math.max(0, fresh.length - room) };
+}
+function useNumbers() {
+  Object.assign(store.draft, { players: [], pairs: [] });
+  setCount(store.draft, 8);
+}
+/** The next session starts with everyone in the group ticked. */
+function resetTicks() {
+  if (!hasGroup()) return;
+  const d = store.draft;
+  d.players = d.players.filter((p) => !p.guest);
+  for (const p of d.players) p.active = true;
+  d.pairs = d.pairs.filter((pair) => pair.every((id) => d.players.some((p) => p.id === id)));
 }
 function save() {
   try {
@@ -48,8 +89,9 @@ function save() {
 }
 
 function addPlayer(owner, { name = '' } = {}) {
-  const next = Math.max(0, ...owner.players.map((p) => Number(p.id.slice(1)))) + 1;
-  const player = { id: `p${next}`, name, active: true, credit: 0 };
+  // Ids are never reused, so a removed regular is not mistaken for a newer one.
+  owner.lastId = Math.max(owner.lastId ?? 0, ...owner.players.map((p) => Number(p.id.slice(1)))) + 1;
+  const player = { id: `p${owner.lastId}`, name, active: true, credit: 0 };
   owner.players.push(player);
   return player;
 }
@@ -57,25 +99,10 @@ function dropPlayer(owner, id) {
   owner.players = owner.players.filter((p) => p.id !== id);
   owner.pairs = owner.pairs.filter((pair) => !pair.includes(id));
 }
-/** Stepping down drops numbered players, then marks named ones away so no name is lost. */
+/** Only used while players are numbers. */
 function setCount(owner, count) {
-  const away = () => owner.players.find((p) => p.id === steppedDown.at(-1) && !p.active);
-  while (active(owner).length < count) {
-    const back = away();
-    if (back) back.active = true;
-    else if (owner.players.length < MAX_PLAYERS) addPlayer(owner);
-    else break;
-    steppedDown.pop();
-  }
-  while (active(owner).length > count) {
-    const spare = active(owner).findLast((p) => !p.name.trim());
-    if (spare) dropPlayer(owner, spare.id);
-    else {
-      const last = active(owner).at(-1);
-      last.active = false;
-      steppedDown.push(last.id);
-    }
-  }
+  while (owner.players.length < count) addPlayer(owner);
+  while (owner.players.length > count) dropPlayer(owner, owner.players.at(-1).id);
 }
 const labels = (owner) => new Map(owner.players.map((p, i) => [p.id, p.name.trim() || `Player ${i + 1}`]));
 
@@ -109,7 +136,7 @@ function place(s, id) {
 // ---------- Views ----------
 
 const PATHS = {
-  back: 'M15 4l-8 8 8 8', next: 'M9 4l8 8-8 8', minus: 'M4 12h16', plus: 'M4 12h16M12 4v16', close: 'M5 5l14 14M19 5L5 19',
+  back: 'M15 4l-8 8 8 8', next: 'M9 4l8 8-8 8', minus: 'M4 12h16', plus: 'M4 12h16M12 4v16', close: 'M5 5l14 14M19 5L5 19', tick: 'M4 12l6 6L20 6',
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${PATHS[name]}"/></svg>`;
 /** Court colours repeat after eight. The number is always there, so colour is never the only cue. */
@@ -126,49 +153,83 @@ const stepper = (id, label, value, max) => `
       <button type="button" data-step="1" data-for="${id}" aria-label="More ${label.toLowerCase()}">${icon('plus')}</button>
     </div></div>`;
 
-/** The courts as the players will see them: lit if there are enough people, hollow if not. */
-function plan(d) {
+function sums(d) {
   const n = active(d).length;
   const used = courtsInUse(n, d.courts, d.mode);
   const need = perCourt(d.mode);
   const resting = n - used * need;
+  if (!used) return [`${plural(need - n, 'more player')} needed`, ''];
+  return [resting ? `${used * need} play, ${resting} ${resting === 1 ? 'rests' : 'rest'}` : `All ${n} play`, used < d.courts ? `Enough players for ${used} of ${d.courts} courts.` : ''];
+}
+/** The courts as the players will see them: lit if there are enough people, hollow if not. */
+function plan(d) {
+  const used = courtsInUse(active(d).length, d.courts, d.mode);
   const tiles = Array.from({ length: d.courts }, (_, i) => `<span class="tile ${i < used ? hue(i + 1) : 'off'}">${i + 1}</span>`).join('');
-  const text = !used ? `<b>Add ${plural(need - n, 'more player')}</b> ${MODES[d.mode]} needs at least ${need}.`
-    : `<b>${used * need} play, ${resting} ${resting === 1 ? 'rests' : 'rest'} each round.</b> ${used < d.courts ? `Enough players for ${used} of ${d.courts} courts.` : resting ? 'Everyone takes turns resting.' : ''}`;
-  return `<div class="tiles" aria-hidden="true">${tiles}</div><p>${text}</p>`;
+  const [main, extra] = sums(d);
+  return `<div class="tiles" aria-hidden="true">${tiles}</div><p><b>${main}${used ? ' each round' : ''}.</b> ${extra}</p>`;
 }
 
-function setupView() {
-  const d = store.draft;
+const modes = (d) => `<fieldset class="seg" aria-label="Game type">${Object.entries(MODES).map(([k, v]) => `<label><input type="radio" name="mode" value="${k}" ${d.mode === k ? 'checked' : ''}>${v}</label>`).join('')}</fieldset>`;
+function startBar() {
   const recent = store.sessions[0];
+  const back = recent && Date.now() - recent.created < RESUME_HOURS * 36e5;
+  return `<div class="foot" id="foot">${back ? `<button class="go quiet other" data-act="open" data-id="${recent.id}">Back to round ${recent.view + 1}</button>` : ''}<button class="go" id="start" data-act="start">Start round 1</button></div>`;
+}
+const setupView = () => (hasGroup() ? groupSetup(store.draft) : numberSetup(store.draft));
+
+/** No group yet: start with numbers, or save the names once. */
+function numberSetup(d) {
   return `<main class="setup">
     <header class="top"><h1>Picklematcher</h1>${store.sessions.length ? '<button class="ghost" data-act="history">Past sessions</button>' : ''}</header>
-    ${recent ? `<button class="line resume" data-act="open" data-id="${recent.id}"><span><b>Back to round ${recent.view + 1}</b><small>${esc(when(recent))}</small></span>${icon('next')}</button>` : ''}
     <div class="form">
-      <fieldset class="seg" aria-label="Game type">${Object.entries(MODES).map(([k, v]) => `<label><input type="radio" name="mode" value="${k}" ${d.mode === k ? 'checked' : ''}>${v}</label>`).join('')}</fieldset>
+      ${modes(d)}
       ${stepper('courts', 'Courts', d.courts, MAX_COURTS)}
-      ${stepper('players', 'Players', active(d).length, MAX_PLAYERS)}
-      <button class="line" data-act="players"><span><b id="who"></b><small id="named"></small></span>${icon('next')}</button>
+      ${stepper('players', 'Players', d.players.length, MAX_PLAYERS)}
       <div class="plan" id="plan" aria-live="polite"></div>
+      <section class="offer"><h2>Same people most weeks?</h2>
+        <p>Save their names once. Each week, untick who is missing.</p>
+        <div class="ways"><button class="way" data-act="import">Paste a list</button><button class="way" data-act="file">Choose a file</button><button class="way" data-act="group">Type names</button></div></section>
     </div>
-    <div class="foot"><button class="go" id="start" data-act="start">Start round 1</button></div>
+    ${startBar()}
   </main>`;
 }
 
-/** Refresh the setup numbers without rebuilding, so press-and-hold on a stepper keeps working. */
+/**
+ * Saved group: the same A to Z board the players will read, with ticks where the
+ * court numbers will be. Starting the round turns the ticks into courts.
+ */
+function groupSetup(d) {
+  const names = labels(d);
+  const byId = new Map(d.players.map((p) => [p.id, p]));
+  const list = alphabetical(d);
+  return `<main class="setup ready">
+    <header class="top"><div class="tally" role="status"><h1><span id="here"></span> here</h1><p id="sums"></p></div>
+      <button class="ghost organise" data-act="organise">Organise</button></header>
+    <div class="prep">${modes(d)}${stepper('courts', 'Courts', d.courts, MAX_COURTS)}</div>
+    <div class="prep tools"><button class="way" data-act="tickall">Tick all</button><button class="way" data-act="untickall">Untick all</button><button class="way" data-act="add">Add player</button></div>
+    <div class="stage"><ul class="dir" data-n="${list.length}" aria-label="Who is here">${list.map((id, i) => `<li><button class="person" role="checkbox" style="--i:${i}" data-act="tick" data-id="${id}">
+      <span class="tile">${icon('tick')}</span><span class="who"><b data-fit>${esc(names.get(id))}</b>${byId.get(id).guest ? '<small>today</small>' : ''}</span></button></li>`).join('')}</ul></div>
+    ${startBar()}
+  </main>`;
+}
+
+/** Refresh the setup numbers without rebuilding, so press-and-hold works and no name moves while ticking. */
 function refreshSetup() {
   const d = store.draft;
-  if (!$('#plan')) return;
+  if (!$('.setup #start')) return;
   $('#courts').value = d.courts;
-  $('#players').value = active(d).length;
-  const named = d.players.filter((p) => p.name.trim());
-  const pairs = d.mode === 'singles' ? 0 : d.pairs.length;
-  $('#who').textContent = named.length ? 'Who is here' : 'Add names';
-  $('#named').textContent = named.length
-    ? `${named.length === d.players.length ? plural(named.length, 'name') : `${named.length} of ${d.players.length} named`}${pairs ? `, ${plural(pairs, 'fixed pair')}` : ''}`
-    : 'Optional. Players find their court by name.';
-  $('#plan').innerHTML = plan(d);
   $('#start').disabled = !canPlay(d);
+  if ($('#plan')) {
+    $('#players').value = d.players.length;
+    $('#plan').innerHTML = plan(d);
+    return;
+  }
+  const n = active(d).length;
+  $('#here').textContent = n;
+  $('#sums').textContent = `${d.players.length - n ? `${d.players.length - n} missing. ` : ''}${sums(d)[0]}`;
+  $('[data-act=tickall]').disabled = n === d.players.length;
+  $('[data-act=untickall]').disabled = !n;
+  for (const p of d.players) $(`.dir [data-id="${p.id}"]`).setAttribute('aria-checked', p.active);
 }
 
 function historyView() {
@@ -249,6 +310,94 @@ function signView(s, id) {
   </div>`;
 }
 
+const textSize = () => `<div class="line sizes"><b>Text size</b><div class="seg" role="group" aria-label="Text size">${[['normal', 'Normal'], ['large', 'Large'], ['xl', 'Extra large']].map(([k, v]) => `<button data-act="text" data-id="${k}" aria-label="${v}" aria-pressed="${store.text === k}">A</button>`).join('')}</div></div>`;
+const sheetTop = (title, back = inside) => `<div class="top"><h2 id="sheet-title" tabindex="-1">${title}</h2><button class="ghost" data-act="${back ? 'organise' : 'close'}">${back ? 'Back' : 'Done'}</button></div>`;
+
+/** Organise, before a session starts: everything about the saved group that is not needed weekly. */
+function organiseSetupView() {
+  return `${sheetTop('Organise', false)}
+  <div class="form">
+    <h3>Your group</h3>
+    <button class="line" data-act="group"><span><b>Edit group</b><small>${plural(group().length, 'name')}${store.draft.pairs.length ? `, ${plural(store.draft.pairs.length, 'fixed pair')}` : ''}</small></span>${icon('next')}</button>
+    <button class="line" data-act="import"><b>Import names</b>${icon('next')}</button>
+    <h3>Move or back up</h3>
+    <button class="line" data-act="copy"><b>Copy the list</b></button>
+    <button class="line" data-act="download"><b>Save as a file</b></button>
+    <p class="note" id="done" role="status">Names stay on this device. Keep a copy in case the browser clears them.</p>
+    <h3>Display</h3>
+    ${textSize()}
+    <h3>Sessions</h3>
+    <button class="line" data-act="history"><b>Past sessions</b>${icon('next')}</button>
+  </div>`;
+}
+
+/** One person who is not in the list yet. */
+function addView() {
+  return `${sheetTop('Add player', false)}
+  <form class="form newcomer" data-form="new">
+    <label for="new-name">Name</label><input class="field" id="new-name" name="name" maxlength="30" autocomplete="off" required>
+    <p class="note" id="done" role="status">Keep them in the group if they will be back.</p>
+    <button class="go" value="today">Just today</button><button class="go line2" value="group">Keep in group</button>
+  </form>`;
+}
+
+function importView() {
+  const add = hasGroup();
+  return `${sheetTop(add ? 'Import names' : 'Save your group')}
+  <div class="form">
+    <button class="way file" data-act="file">Choose a file</button>
+    <label for="paste">Or paste names, one per line.</label>
+    <textarea class="field" id="paste" placeholder="Ana&#10;Ben&#10;Carla" autocomplete="off" spellcheck="false"></textarea>
+    <p class="note" id="found" role="status"></p>
+    <button class="go" data-act="merge">${add ? 'Add to group' : 'Save group'}</button>
+    ${add ? '<button class="go line2" data-act="replace">Replace group</button>' : ''}
+  </div>`;
+}
+function refreshImport() {
+  const { fresh, known } = compare(group().map((p) => p.name), namesFromPaste($('#paste').value));
+  const total = fresh.length + known;
+  $('#found').textContent = !total ? 'A text or CSV file works. In a table, the first column is used.' : `${plural(total, 'name')}.${known ? ` ${known} repeated or already in the group.` : ''}`;
+  for (const act of ['merge', 'replace']) if ($(`[data-act=${act}]`)) $(`[data-act=${act}]`).disabled = !total;
+}
+
+function pairsView(o, free) {
+  const names = labels(o);
+  const options = (first) => `<option value="">${first}</option>${free.map((p) => `<option value="${p.id}">${esc(names.get(p.id))}</option>`).join('')}`;
+  return o.mode === 'singles' ? '' : `<details id="d-pairs"><summary>Fixed pairs${o.pairs.length ? ` (${o.pairs.length})` : ''}</summary><p>These two always play on the same team${o.rounds ? '' : ', every week'}.</p>
+      <ul class="pairs">${o.pairs.map((pair, i) => `<li><span>${and(pair.map((id) => esc(names.get(id))))}</span><button class="sq" data-act="unpair" data-id="${i}" aria-label="Separate ${and(pair.map((id) => esc(names.get(id))))}">${icon('close')}</button></li>`).join('')}</ul>
+      ${free.length > 1 ? `<form class="pick" data-form="pair"><select class="field" name="a" aria-label="First player" required>${options('Player')}</select><select class="field" name="b" aria-label="Second player" required>${options('Partner')}</select><button class="go">Pair</button></form>` : ''}</details>`;
+}
+/** Two people with one name cannot tell which row is theirs. */
+function sameNames(players) {
+  const seen = players.map((p) => sameName(p.name)).filter(Boolean);
+  const twice = players.find((p) => p.name.trim() && seen.filter((n) => n === sameName(p.name)).length > 1);
+  return twice ? `<p class="note"><b>Two players are called ${esc(twice.name.trim())}.</b> Add an initial so they can tell which is theirs.</p>` : '';
+}
+
+/** The lasting list: rename, remove, pairs. */
+function groupView() {
+  const d = store.draft;
+  const members = group();
+  const names = labels(d);
+  const paired = new Set(d.pairs.flat());
+  const partner = (id) => d.mode !== 'singles' && d.pairs.find((pair) => pair.includes(id))?.find((x) => x !== id);
+  const at = new Map(order.map((id, i) => [id, i]));
+  members.sort((a, b) => (at.get(a.id) ?? -1) - (at.get(b.id) ?? -1));
+  return `${sheetTop(`Your group <span id="size">${members.length || ''}</span>`)}
+  ${notice || groupUndo.length ? `<div class="notice" role="status"><span>${esc(notice || groupUndo.at(-1).label)}</span>${groupUndo.length ? '<button class="ghost" data-act="regroup">Undo</button>' : ''}</div>` : ''}
+  <div class="form">
+    <form class="addrow" data-form="member"><input class="field" name="name" placeholder="Add a name" aria-label="New name" maxlength="30" autocomplete="off" enterkeyhint="enter"><button class="go">Add</button></form>
+    ${sameNames(members)}
+    ${members.length ? pairsView(d, members.filter((p) => !paired.has(p.id))) : '<p class="note">Everyone you add is saved for next time.</p>'}
+    <ul class="people">${members.map((p) => {
+      const label = esc(p.name.trim());
+      return `<li><div><input class="field" data-name="${p.id}" value="${esc(p.name)}" aria-label="Name for ${label}" maxlength="30" autocomplete="off" enterkeyhint="next">${partner(p.id) ? `<small>with ${esc(names.get(partner(p.id)))}</small>` : ''}</div>
+        <button class="sq" data-act="remove" data-id="${p.id}" aria-label="Remove ${label}">${icon('close')}</button></li>`;
+    }).join('')}</ul>
+    ${members.length ? '<button class="line danger" data-act="disband"><b>Delete this group</b></button>' : ''}
+  </div>`;
+}
+
 function organiseView(s) {
   const latest = isLatest(s);
   const toggle = (key, label) => `<label class="line check"><b>${label}</b><input type="checkbox" data-pref="${key}" ${store[key] ? 'checked' : ''}></label>`;
@@ -263,7 +412,7 @@ function organiseView(s) {
     <button class="line" data-act="reshuffle" ${canPlay(s) ? '' : 'disabled'}><b>Reshuffle</b></button>` : `<h3>Round ${s.view + 1}</h3>`}
     ${canSpeak ? `<button class="line" data-act="speak"><b>Read aloud</b></button>` : ''}
     <h3>Display</h3>
-    <div class="line sizes"><b>Text size</b><div class="seg" role="group" aria-label="Text size">${[['normal', 'Normal'], ['large', 'Large'], ['xl', 'Extra large']].map(([k, v]) => `<button data-act="text" data-id="${k}" aria-label="${v}" aria-pressed="${store.text === k}">A</button>`).join('')}</div></div>
+    ${textSize()}
     ${'wakeLock' in navigator ? toggle('awake', 'Keep the screen on') : ''}
     ${canSpeak ? toggle('autoRead', 'Read new rounds aloud') : ''}
     <h3>Sessions</h3>
@@ -272,37 +421,37 @@ function organiseView(s) {
   </div>`;
 }
 
-function playersView(o) {
-  const inPlay = Boolean(o.rounds);
-  const names = labels(o);
-  const { games } = inPlay ? tally(o.rounds) : { games: new Map() };
-  const paired = new Set(o.pairs.flat());
-  const free = order.map((id) => o.players.find((p) => p.id === id)).filter((p) => p && !paired.has(p.id) && p.active);
-  const options = (first) => `<option value="">${first}</option>${free.map((p) => `<option value="${p.id}">${esc(names.get(p.id))}</option>`).join('')}`;
-  const seen = o.players.map((p) => p.name.trim().toLowerCase()).filter(Boolean);
-  const twice = o.players.find((p) => p.name.trim() && seen.filter((n) => n === p.name.trim().toLowerCase()).length > 1);
-  const partner = (id) => o.mode !== 'singles' && o.pairs.find((pair) => pair.includes(id))?.find((x) => x !== id);
-  return `<div class="top"><h2 id="sheet-title" tabindex="-1">Who is here <span id="here">${active(o).length}</span></h2>${inPlay ? '<button class="ghost" data-act="organise">Back</button>' : '<button class="ghost" data-act="close">Done</button>'}</div>
+/** Regulars who are not in this session's list, for example because they joined the group since. */
+function absent(s) {
+  const ids = new Set(s.players.map((p) => p.gid));
+  const known = new Set(s.players.map((p) => sameName(p.name)));
+  return group().filter((p) => !ids.has(p.id) && !known.has(sameName(p.name)));
+}
+
+/** Who is here, during a session. */
+function playersView(s) {
+  const names = labels(s);
+  const { games } = tally(s.rounds);
+  const paired = new Set(s.pairs.flat());
+  const others = absent(s);
+  const partner = (id) => s.mode !== 'singles' && s.pairs.find((pair) => pair.includes(id))?.find((x) => x !== id);
+  return `${sheetTop(`Who is here <span>${active(s).length}</span>`, true)}
   <div class="form">
-    <form class="addrow" data-form="add"><input class="field" name="name" placeholder="${inPlay ? 'Late arrival' : 'Add a name'}" aria-label="New player name" maxlength="30" autocomplete="off"><button class="go">Add</button></form>
-    ${twice ? `<p class="note"><b>Two players are called ${esc(twice.name.trim())}.</b> Add an initial so they can tell which is theirs.</p>` : ''}
-    ${inPlay ? '' : `<details id="d-paste"><summary>Paste a list</summary>
-      <label for="paste">One name per line. This replaces the current list.</label>
-      <textarea class="field" id="paste" placeholder="Ana&#10;Ben&#10;Chris"></textarea>
-      <button class="go" data-act="paste">Use these names</button></details>`}
-    ${o.mode === 'singles' ? '' : `<details id="d-pairs"><summary>Fixed pairs${o.pairs.length ? ` (${o.pairs.length})` : ''}</summary><p>These two always play on the same team.</p>
-      <ul class="pairs">${o.pairs.map((pair, i) => `<li><span>${and(pair.map((id) => esc(names.get(id))))}</span><button class="sq" data-act="unpair" data-id="${i}" aria-label="Separate ${and(pair.map((id) => esc(names.get(id))))}">${icon('close')}</button></li>`).join('')}</ul>
-      ${free.length > 1 ? `<form class="pick" data-form="pair"><select class="field" name="a" aria-label="First player" required>${options('Player')}</select><select class="field" name="b" aria-label="Second player" required>${options('Partner')}</select><button class="go">Pair</button></form>` : ''}</details>`}
-    <p class="note" id="how">${inPlay ? 'Untick anyone who leaves. Changes start next round.' : 'Untick anyone who is not here today. Their name is kept.'}</p>
+    <form class="addrow ${hasGroup() ? 'two' : ''}" data-form="add"><input class="field" name="name" placeholder="Late arrival" aria-label="New player name" maxlength="30" autocomplete="off">
+      <button class="go" value="today">${hasGroup() ? 'Just today' : 'Add'}</button>${hasGroup() ? '<button class="go line2" value="group">Keep in group</button>' : ''}</form>
+    ${sameNames(s.players)}
+    ${pairsView(s, s.players.filter((p) => !paired.has(p.id) && p.active))}
+    ${!hasGroup() && s.players.filter((p) => p.name.trim()).length > 1 ? '<button class="line" data-act="keepnames"><span><b>Save these names as your group</b><small>Next time, just untick who is missing.</small></span></button>' : ''}
+    <p class="note" id="how">Tick anyone who turns up late. Untick anyone who leaves. Changes start next round.</p>
     <ul class="people">${order.map((id) => {
-      const p = o.players.find((x) => x.id === id);
+      const p = s.players.find((x) => x.id === id) ?? others.find((x) => `g${x.id}` === id);
       if (!p) return '';
-      const label = esc(names.get(id));
-      const facts = [inPlay && plural(games.get(id) ?? 0, 'game'), partner(id) && `with ${esc(names.get(partner(id)))}`].filter(Boolean).join(', ');
-      return `<li class="${p.active ? '' : 'away'}">
-        <label class="tick"><input type="checkbox" id="here-${id}" data-here="${id}" aria-label="${label} is here" ${p.active ? 'checked' : ''}></label>
-        <div><input class="field" data-name="${id}" value="${esc(p.name)}" placeholder="${label}" aria-label="Name for ${label}" maxlength="30" autocomplete="off" enterkeyhint="next">${facts ? `<small>${facts}</small>` : ''}</div>
-        ${inPlay ? '' : `<button class="sq" data-act="remove" data-id="${id}" aria-label="Remove ${label}">${icon('close')}</button>`}
+      const here = names.has(id) && p.active;
+      const label = esc(names.get(id) ?? p.name);
+      const facts = [names.has(id) && plural(games.get(id) ?? 0, 'game'), partner(id) && `with ${esc(names.get(partner(id)))}`].filter(Boolean).join(', ');
+      return `<li class="${here ? '' : 'away'}">
+        <label class="tick"><input type="checkbox" id="here-${id}" data-here="${id}" aria-label="${label} is here" ${here ? 'checked' : ''}></label>
+        <div>${names.has(id) ? `<input class="field" data-name="${id}" value="${esc(p.name)}" placeholder="${label}" aria-label="Name for ${label}" maxlength="30" autocomplete="off" enterkeyhint="next">` : `<b class="field">${label}</b>`}${facts ? `<small>${facts}</small>` : ''}</div>
       </li>`;
     }).join('')}</ul>
   </div>`;
@@ -317,6 +466,9 @@ function playersView(o) {
  */
 function fit() {
   const stage = $('.stage');
+  // Moving to a name by keyboard or switch must not leave it behind the fixed bars.
+  const bar = (sel) => ($(sel, app)?.offsetHeight ?? 0) + 4;
+  document.documentElement.style.scrollPadding = `${bar('.top')}px 0 ${split.matches && stage && !$('.ready') ? 0 : bar('#foot')}px`;
   if (!stage) return shrink(app);
   const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
   // Phones can enlarge text without telling the page. Measure it, so names grow by the same amount.
@@ -324,7 +476,9 @@ function fit() {
   const boost = Math.min(2, Math.max(1, enlarged.offsetWidth / plain.offsetWidth || 1));
   document.documentElement.style.setProperty('--boost', boost);
   const min = 1.25 * rem * boost * SIZES[store.text];
-  const space = document.documentElement.clientHeight - $('.top').offsetHeight - (split.matches ? 0 : $('#foot').offsetHeight);
+  const setup = Boolean($('.ready'));
+  const used = [...document.querySelectorAll(setup ? '#app .top, .prep, #foot' : split.matches ? '#app .top' : '#app .top, #foot')].reduce((sum, el) => sum + el.offsetHeight, 0);
+  const space = document.documentElement.clientHeight - used;
   const layout = (n, width, least, colMin, limit) => {
     const most = Math.max(1, Math.min(limit, Math.floor(width / colMin)));
     let cols = 1;
@@ -334,8 +488,8 @@ function fit() {
 
   const dir = $('.dir');
   if (dir) {
-    const line = split.matches ? 0 : 1.2 * rem * boost;
-    const least = Math.max(48, min * 1.15 + line + 8);
+    const line = split.matches || setup ? 0 : 1.2 * rem * boost;
+    const least = Math.max(setup ? 44 : 48, min * 1.15 + line + 8);
     const g = layout(Number(dir.dataset.n), dir.clientWidth, least, min * 7.1, 4);
     const h = Math.max(least, Math.min(space / g.rows, 128));
     const name = Math.max(min, Math.min((h - line) * 0.68, g.width / 6.6, 72));
@@ -414,11 +568,23 @@ function render() {
 }
 function renderSheet() {
   const s = session();
-  paint(sheet, page === 'players' ? playersView(owner()) : organiseView(s));
+  const views = { players: () => playersView(s), organise: () => (s ? organiseView(s) : organiseSetupView()), add: addView, group: groupView, import: importView };
+  paint(sheet, views[page]());
+  if (page === 'import') refreshImport();
 }
 function showSheet(next) {
+  inside = sheetOpen && next !== 'organise' && (page === 'organise' || inside);
   page = next;
-  if (next === 'players') order = alphabetical(owner());
+  if (next !== 'group') notice = '';
+  if (next === 'group') order = alphabetical(store.draft);
+  if (next === 'players') {
+    // Late regulars are the usual reason to come here, so whoever is missing is on top.
+    const s = session();
+    const all = [...s.players.map((p) => ({ ...p, away: !p.active })), ...absent(s).map((p) => ({ ...p, id: `g${p.id}`, away: true }))];
+    const names = labels(s);
+    const name = (p) => names.get(p.id) ?? p.name;
+    order = all.sort((a, b) => b.away - a.away || collator.compare(name(a), name(b))).map((p) => p.id);
+  }
   closeSign();
   renderSheet();
   if (!sheet.open) sheet.showModal();
@@ -556,9 +722,12 @@ function commit() {
 const actions = {
   start() {
     const d = store.draft;
+    if (!canPlay(d)) return;
     const s = { ...structuredClone(d), id: Date.now().toString(36), created: Date.now(), rounds: [], view: 0 };
+    if (hasGroup()) for (const p of s.players) if (!p.guest) p.gid = p.id;
     s.rounds = [makeRound(s, [])];
     store.sessions.unshift(s);
+    resetTicks();
     store.sessions.length = Math.min(store.sessions.length, 50);
     save();
     flip = true;
@@ -659,23 +828,105 @@ const actions = {
     closeSheet();
     render();
   },
-  paste() {
-    const names = parseNames($('#paste').value).slice(0, MAX_PLAYERS);
-    if (!names.length) return $('#paste').focus();
-    const d = store.draft;
-    d.players = [];
-    d.pairs = [];
-    steppedDown = [];
-    names.forEach((name) => addPlayer(d, { name }));
-    order = alphabetical(d);
+
+  // The saved group
+  tick(id) {
+    const p = store.draft.players.find((x) => x.id === id);
+    p.active = !p.active;
     save();
-    $('#d-paste').open = false;
+    refreshSetup();
+  },
+  tickall() { tickEveryone(true); },
+  untickall() { tickEveryone(false); },
+  add() {
+    showSheet('add');
+    $('#new-name').focus();
+  },
+  group() {
+    showSheet('group');
+    if (!hasGroup()) $('[data-form=member] input').focus();
+  },
+  import() { showSheet('import'); },
+  file() { $('#file').click(); },
+  merge() {
+    const first = !hasGroup();
+    const { added, known, over } = addToGroup(namesFromPaste($('#paste').value));
+    groupUndo = groupUndo.filter((u) => !u.whole);
+    save();
+    if (first) return actions.close(); // straight to the ticks
+    showSheet('group');
+    notice = `${added} added${known ? `, ${known} already there` : ''}${over ? `. No room for ${over} more` : ''}`;
+    renderSheet();
+  },
+  replace() {
+    const d = store.draft;
+    const before = structuredClone({ players: d.players, pairs: d.pairs });
+    const { fresh } = compare([], namesFromPaste($('#paste').value));
+    const old = new Map(group().map((p) => [sameName(p.name), p]));
+    const guests = d.players.filter((p) => p.guest);
+    d.players = guests;
+    // People in both lists keep their tick and their fixed pair.
+    for (const name of fresh.slice(0, MAX_PLAYERS - guests.length)) {
+      const kept = old.get(sameName(name));
+      if (kept) d.players.push({ ...kept, name });
+      else addPlayer(d, { name });
+    }
+    d.pairs = d.pairs.filter((pair) => pair.every((id) => d.players.some((p) => p.id === id)));
+    groupUndo = [{ label: 'Group replaced', whole: true, run: () => Object.assign(d, before) }];
+    save();
+    showSheet('group');
+    notice = 'Group replaced';
     renderSheet();
   },
   remove(id) {
-    dropPlayer(store.draft, id);
+    const d = store.draft;
+    const player = d.players.find((p) => p.id === id);
+    const pair = d.pairs.find((x) => x.includes(id));
+    dropPlayer(d, id);
+    if (!hasGroup()) useNumbers();
+    groupUndo.push({ label: `${player.name.trim()} removed`, run() {
+      if (!hasGroup()) Object.assign(d, { players: [], pairs: [] });
+      d.players.push(player);
+      const free = pair?.every((x) => d.players.some((p) => p.id === x) && !d.pairs.flat().includes(x));
+      if (free) d.pairs.push(pair);
+    } });
+    notice = '';
     save();
     renderSheet();
+    $('[data-act=regroup]').focus({ preventScroll: true });
+  },
+  regroup() {
+    groupUndo.pop()?.run();
+    notice = groupUndo.length ? '' : 'Undone';
+    save();
+    renderSheet();
+  },
+  disband() {
+    if (!confirm('Delete the saved group? Past sessions are kept. This cannot be undone.')) return;
+    groupUndo = [];
+    useNumbers();
+    save();
+    actions.close();
+  },
+  keepnames() {
+    addToGroup(session().players.map((p) => p.name).filter((n) => n.trim()));
+    // The people here are the group now, so they are not listed twice.
+    for (const p of session().players) p.gid = group().find((m) => sameName(m.name) === sameName(p.name))?.id;
+    save();
+    renderSheet();
+    announce('Group saved');
+  },
+  async copy() {
+    const ok = await copyText(groupText());
+    if ($('#done')) $('#done').textContent = ok ? `Copied ${plural(group().length, 'name')}. Paste them into a message or note.` : 'Copying was blocked. Save as a file instead.';
+  },
+  download() {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([groupText()], { type: 'text/plain;charset=utf-8' }));
+    a.download = 'picklematcher-group.txt';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+    $('#done').textContent = 'Saved as picklematcher-group.txt. Import it on another phone.';
   },
   unpair(i) {
     owner().pairs.splice(Number(i), 1);
@@ -684,12 +935,71 @@ const actions = {
   },
 };
 
+const groupText = () => {
+  const names = group().map((p) => p.name.trim()).sort(collator.compare);
+  return `${names.join('\n')}\n`;
+};
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch { // older browsers, or no permission
+    const t = Object.assign(document.createElement('textarea'), { value: text });
+    sheet.append(t);
+    t.select();
+    const ok = document.execCommand('copy');
+    t.remove();
+    return ok;
+  }
+}
+function tickEveryone(here) {
+  for (const p of store.draft.players) p.active = here;
+  save();
+  refreshSetup();
+}
+
+/**
+ * Add one person by name to the session or to today's setup. Someone already
+ * listed is ticked instead of being added twice. Returns a message if nothing changed.
+ */
+function addPerson(o, name, keep) {
+  const k = sameName(name);
+  if (!k) return 'Type a name first.';
+  const listed = o.players.find((p) => sameName(p.name) === k);
+  if (listed?.active) return `${listed.name.trim()} is already here. Add an initial to tell them apart.`;
+  if (!listed && o.players.length >= MAX_PLAYERS) return `The list is full at ${MAX_PLAYERS} players.`;
+  const others = active(o);
+  const p = listed ?? addPlayer(o, { name });
+  if (!o.rounds) {
+    if (!listed && !keep) p.guest = true;
+    if (listed && keep) delete p.guest;
+  } else {
+    if (keep && hasGroup()) addToGroup([name]);
+    const member = group().find((m) => sameName(m.name) === k);
+    if (member) p.gid = member.id;
+    p.credit = joinCredit(p, others, o.rounds);
+    order = [p.id, ...order.filter((x) => x !== p.id && x !== `g${member?.id}`)]; // on top, so it is clear the name went in
+  }
+  p.active = true;
+  save();
+}
+
 function setHere(id, here) {
-  const o = owner();
-  const p = o.players.find((x) => x.id === id);
-  if (here && o.rounds) p.credit = joinCredit(p, active(o), o.rounds);
+  const o = session();
+  let p = o.players.find((x) => x.id === id);
+  if (!p) { // a regular who was not in this session's list
+    const member = group().find((m) => `g${m.id}` === id);
+    const others = active(o);
+    p = addPlayer(o, { name: member.name });
+    p.gid = member.id;
+    p.credit = joinCredit(p, others, o.rounds);
+    order = order.map((x) => (x === id ? p.id : x));
+    save();
+    renderSheet();
+    return $(`#here-${p.id}`).focus();
+  }
+  if (here) p.credit = joinCredit(p, active(o), o.rounds);
   p.active = here;
-  steppedDown = steppedDown.filter((x) => x !== id);
   save();
   renderSheet();
 }
@@ -748,6 +1058,20 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('contextmenu', (e) => e.target.closest('[data-step]') && e.preventDefault());
 
+let nameBefore = '';
+async function readFile(input) {
+  const [file] = input.files;
+  if (!file) return;
+  const names = namesFromFile(decode(await file.arrayBuffer()));
+  input.value = ''; // so the same file can be chosen again
+  if (page !== 'import' || !sheetOpen) showSheet('import');
+  $('#paste').value = names.join('\n'); // shown before it is saved
+  refreshImport();
+  if (!names.length) $('#found').textContent = 'No names found in that file. It should have one name per line.';
+}
+document.addEventListener('focusin', (e) => {
+  if (e.target.dataset.name) nameBefore = e.target.value;
+});
 document.addEventListener('focusin', (e) => e.target.matches('[data-count]') && e.target.select());
 document.addEventListener('change', (e) => {
   const t = e.target;
@@ -756,6 +1080,12 @@ document.addEventListener('change', (e) => {
     store.draft.mode = t.value;
     commit();
     $(`input[value="${t.value}"]`).focus();
+  } else if (t.id === 'file') readFile(t);
+  else if (t.dataset.name && !session() && !t.value.trim()) {
+    // A saved name cannot be blank: remove is a separate, undoable step.
+    t.value = nameBefore;
+    owner().players.find((p) => p.id === t.dataset.name).name = nameBefore;
+    save();
   } else if (t.dataset.here) setHere(t.dataset.here, t.checked);
   else if (t.dataset.pref) {
     store[t.dataset.pref] = t.checked;
@@ -764,6 +1094,7 @@ document.addEventListener('change', (e) => {
   }
 });
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'paste') return refreshImport();
   const id = e.target.dataset.name;
   if (!id) return;
   owner().players.find((p) => p.id === id).name = e.target.value;
@@ -773,21 +1104,51 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && sign.open) return closeSign();
   if (e.key !== 'Enter') return;
   if (e.target.matches('[data-count]')) e.target.blur();
-  if (e.target.dataset.name) (e.target.closest('li').nextElementSibling?.querySelector('input') ?? $('[data-form="add"] input')).focus();
+  if (e.target.dataset.name) (e.target.closest('li').nextElementSibling?.querySelector('input') ?? $('.addrow input')).focus();
 });
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const o = owner();
   const data = new FormData(e.target);
-  if (e.target.dataset.form === 'add') {
-    if (o.players.length >= MAX_PLAYERS) return;
-    const others = active(o);
-    const p = addPlayer(o, { name: data.get('name').trim() });
-    if (o.rounds) p.credit = joinCredit(p, others, o.rounds);
-    order.unshift(p.id); // on top, so it is clear the name went in
+  const { form } = e.target.dataset;
+  const name = (data.get('name') ?? '').trim();
+  const keep = e.submitter?.value === 'group';
+  if (form === 'new') {
+    const problem = addPerson(o, name, keep);
+    if (problem) {
+      $('#done').textContent = problem;
+      return $('#new-name').focus();
+    }
+    actions.close();
+    announce(`${name} added`);
+    $('[data-act=add]').focus({ preventScroll: true });
+  } else if (form === 'member') {
+    if (!name) return;
+    const { added, over } = addToGroup([name]);
+    if (added) order.unshift(o.players.at(-1).id);
+    if (added) groupUndo = groupUndo.filter((u) => !u.whole);
+    const listed = o.players.find((p) => sameName(p.name) === sameName(name));
+    if (!added && listed?.guest) { // here just for today until now
+      delete listed.guest;
+      notice = '';
+    } else notice = added ? '' : over ? `The list is full at ${MAX_PLAYERS} players` : `${name} is already in the group`;
     save();
     renderSheet();
-    $('[data-form="add"] input').focus();
+    $('.addrow input').focus();
+  } else if (form === 'add') {
+    // In a session without names, a blank name adds another numbered player.
+    let problem;
+    if (name || hasGroup()) problem = addPerson(o, name, keep);
+    else if (o.players.length < MAX_PLAYERS) {
+      const others = active(o);
+      const p = addPlayer(o);
+      p.credit = joinCredit(p, others, o.rounds);
+      order.unshift(p.id);
+      save();
+    }
+    renderSheet();
+    if (problem) $('#how').textContent = problem;
+    $('.addrow input').focus();
   } else {
     const [a, b] = [data.get('a'), data.get('b')];
     if (a === b) return;
@@ -822,6 +1183,7 @@ document.addEventListener('visibilitychange', stayAwake);
 addEventListener('hashchange', () => {
   swapping = null;
   forgetUndo();
+  groupUndo = [];
   if (canSpeak) speechSynthesis.cancel();
   closeSign();
   closeSheet();

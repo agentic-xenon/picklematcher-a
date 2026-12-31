@@ -11,7 +11,8 @@ Fair pickleball pairings for a group that has just turned up at the courts. Set 
 - A to Z board: every player finds their own name, court and partner, on one screen
 - Tap a name for a full-screen sign: court, partner, opponents
 - Landscape tablet shows names and courts together
-- Tick who is here from a saved list of names
+- Saved group: paste, choose a file (.txt or .csv) or type names once, then untick who is missing each week
+- Add someone just for today or keep them in the group; copy the group or save it as a file
 - Reshuffle a round, or swap two players, with undo
 - Reads rounds aloud, three text sizes, past sessions
 - Installable, and works offline after the first visit
@@ -33,9 +34,12 @@ The app has no dependencies and no build step. `playwright-core` is only used by
 ## Layout
 
 - `public/engine.js`: pairing logic, pure functions, covered by `test/`
+- `public/group.js`: reads names from pasted text and files
 - `public/app.js`: screens, state and events
 - `public/sw.js`: offline cache
 - `public/fonts/`: Archivo, self-hosted under the SIL Open Font License
+- `testing/chrome.js`: starts and stops the app and Chrome for each test file
+- `test/group.test.js`: the saved group, backup and older data
 - `test/session.test.js`: plays through a session in Chrome
 - `test/layout.test.js`: checks every screen for cropped or overlapping controls on narrow screens and with enlarged text
 

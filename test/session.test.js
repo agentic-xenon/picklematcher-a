@@ -1,24 +1,16 @@
 // Plays through a session in Chrome: the board fits, and every organiser change shows on it.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright-core';
+import { close, open } from '../testing/chrome.js';
 
-let server;
+let app;
 let browser;
 let url;
 before(async () => {
-  server = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], { env: { ...process.env, PORT: '0' } });
-  const [line] = await once(server.stdout, 'data');
-  url = String(line).match(/http\S+/)[0];
-  browser = await chromium.launch({ channel: 'chrome' });
+  app = await open();
+  ({ browser, url } = app);
 });
-after(async () => {
-  await browser?.close();
-  server?.kill();
-});
+after(() => close(app));
 
 /** Opens a session with the given names. */
 async function begin(t, viewport, names, courts) {
@@ -29,13 +21,11 @@ async function begin(t, viewport, names, courts) {
   await page.goto(url);
   await page.fill('#courts', String(courts));
   await page.press('#courts', 'Enter');
-  await page.click('#app [data-act=players]');
-  await page.click('#d-paste summary');
+  await page.click('[data-act=import]');
   await page.fill('#paste', names.join('\n'));
-  await page.click('[data-act=paste]');
-  await page.click('[data-act=close]');
+  await page.click('[data-act=merge]');
   await page.click('[data-act=start]');
-  await page.waitForSelector('.dir');
+  await page.waitForSelector('.round');
   return page;
 }
 const GROUP = 'Ana Ben Carla Dev Elena Farah Gus Hannah Ivan Jo Kenji Leila Marcus Nadia Omar Priya Quentin Rosa Sam Tessa Umar Vera Will Xavier Yuki Zoe'.split(' ');
@@ -83,7 +73,7 @@ test('organiser changes: swap, undo, away, late arrival, courts, reshuffle, sing
   await page.click('[aria-label="Ana is here"]');
   for (const name of ['Zed', 'Kit', 'Lou']) {
     await page.fill('[data-form=add] input', name);
-    await page.click('[data-form=add] button');
+    await page.click('[data-form=add] [value=today]');
   }
   await page.click('#sheet [data-act=organise]');
   await page.click('[data-act=close]');
@@ -106,19 +96,9 @@ test('organiser changes: swap, undo, away, late arrival, courts, reshuffle, sing
   assert.match(await page.textContent('h1'), /Round 2/);
   await page.click('[data-act=organise]');
   await page.click('#sheet [data-act=home]');
+  await page.waitForSelector('.setup');
   await page.check('[name=mode][value=singles]', { force: true });
   await page.click('[data-act=start]');
-  await page.waitForSelector('.dir');
+  await page.waitForSelector('.round');
   assert.equal((await board(page)).filter((l) => l.includes('against')).length, 4);
-});
-
-test('stepping down marks named players away instead of losing them', async (t) => {
-  const page = await begin(t, { width: 390, height: 844 }, GROUP.slice(0, 6), 1);
-  await page.click('[data-act=organise]');
-  await page.click('#sheet [data-act=home]');
-  await page.click('[data-step="-1"][data-for=players]');
-  assert.equal(await page.inputValue('#players'), '5');
-  await page.click('#app [data-act=players]');
-  assert.equal(await page.inputValue('[data-name=p6]'), 'Farah');
-  assert.equal(await page.isChecked('#here-p6'), false);
 });

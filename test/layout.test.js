@@ -2,10 +2,7 @@
 // that nothing is cropped, overlapping or off the side. Needs Chrome installed.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright-core';
+import { close, open } from '../testing/chrome.js';
 
 const WIDTHS = [280, 320, 360, 412];
 // `root` is the browser's font size setting; `boost` enlarges drawn text without
@@ -20,19 +17,14 @@ const TEXT = [
   { name: 'boosted text in a wide font', root: 16, boost: 160, font: WIDE },
 ];
 
-let server;
+let app;
 let browser;
 let url;
 before(async () => {
-  server = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], { env: { ...process.env, PORT: '0' } });
-  const [line] = await once(server.stdout, 'data');
-  url = String(line).match(/http\S+/)[0];
-  browser = await chromium.launch({ channel: 'chrome' });
+  app = await open();
+  ({ browser, url } = app);
 });
-after(async () => {
-  await browser?.close();
-  server?.kill();
-});
+after(() => close(app));
 
 /** Runs in the page. Returns a description of each layout problem. */
 function findProblems(width) {
@@ -45,14 +37,14 @@ function findProblems(width) {
   for (const el of els) {
     const { left, right } = box.get(el);
     // Signs run to the very edge on purpose; their text is checked below.
-    const edge = el.closest('.stage, .history') || el.matches('.resume, .me') ? 0 : 7;
+    const edge = el.closest('.stage, .history') || el.matches('.me') ? 0 : 7;
     if (left < edge - .5 || right > width - edge + .5) problems.push(`${name(el)} is off the side`);
     // Name fields may scroll while typing; counters, buttons and headings must show in full.
     if (el.matches('button, [type=number], h1, h2, h3, .tile, [data-fit], .seg label') && el.scrollWidth > el.clientWidth + 1) problems.push(`${name(el)} is cropped: needs ${el.scrollWidth}px, has ${el.clientWidth}px`);
     if (el.matches('button') && (el.offsetWidth < 44 || el.offsetHeight < 44)) problems.push(`${name(el)} is a small target: ${el.offsetWidth} by ${el.offsetHeight}px`);
     if (el.matches('button, [type=number]') && el.scrollHeight > el.clientHeight + 1) problems.push(`${name(el)} is cropped: needs ${el.scrollHeight}px of height, has ${el.clientHeight}px`);
   }
-  const layer = (el) => el.closest('.top, .foot, .signfoot'); // sticky bars cover content by design
+  const layer = (el) => el.closest('.top, .foot, .signfoot, .notice'); // sticky bars cover content by design
   els.forEach((a, i) => els.slice(i + 1).forEach((b) => {
     if (a.contains(b) || b.contains(a) || layer(a) !== layer(b)) return;
     const [p, q] = [box.get(a), box.get(b)];
@@ -86,17 +78,40 @@ test('narrow screens and large text', { concurrency: 4 }, async (t) => {
       await count('#players', 80);
       await check('setup, two digits');
       await count('#courts', 2);
-      await page.click('#app [data-act=players]');
-      await page.click('#d-paste summary');
-      await check('names');
+      await page.click('[data-act=import]');
+      await check('import, first time');
       await page.fill('#paste', 'Ana\nBen\nChristopher\nDominique\nAlexandra\nJo Anne\nGus\nHannah\nMaximilian\nFlo');
-      await page.click('[data-act=paste]');
+      await page.click('[data-act=merge]');
+      for (const size of ['normal', 'large', 'xl']) {
+        await page.click('[data-act=organise]');
+        await page.click(`[data-act=text][data-id=${size}]`);
+        await check(`organise the group, ${size}`);
+        await page.click('[data-act=close]');
+        await page.click('[aria-checked] >> nth=2');
+        await check(`who is here, ${size}`);
+      }
+      await page.click('[data-act=tickall]');
+      await page.click('[data-act=organise]');
+      await page.click('[data-act=text][data-id=normal]');
+      await page.click('#sheet [data-act=import]');
+      await page.fill('#paste', 'Ana');
+      await check('import into a group');
+      await page.click('[data-act=organise] >> nth=-1');
+      await page.click('#sheet [data-act=group]');
       await page.click('#d-pairs summary');
-      await page.selectOption('[name=a]', 'p1');
-      await page.selectOption('[name=b]', 'p3');
+      await page.selectOption('[name=a]', { label: 'Ana' });
+      await page.selectOption('[name=b]', { label: 'Christopher' });
       await page.click('[data-form=pair] button');
-      await check('names filled in');
+      await page.click('[aria-label="Remove Maximilian"]');
+      await check('edit group');
+      await page.click('[data-act=regroup]');
+      await page.click('#sheet [data-act=organise]');
       await page.click('[data-act=close]');
+      await page.click('[data-act=add]');
+      await check('add player');
+      await page.fill('#new-name', 'Kit');
+      await page.click('[value=today]');
+      await check('who is here, with a guest');
       await page.click('[data-act=start]');
       await page.waitForSelector('.dir');
       await page.click('[data-act=new]');
@@ -125,9 +140,10 @@ test('narrow screens and large text', { concurrency: 4 }, async (t) => {
       await check('finished round');
       await page.click('[data-act=organise]');
       await page.click('#sheet [data-act=home]');
-      await page.waitForSelector('.resume');
+      await page.waitForSelector('#foot [data-act=open]');
       await check('setup with a session');
-      await page.click('[data-act=history]');
+      await page.click('[data-act=organise]');
+      await page.click('#sheet [data-act=history]');
       await page.waitForSelector('.history');
       await check('past sessions');
       assert.deepEqual(found, []);

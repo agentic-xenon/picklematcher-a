@@ -1,6 +1,6 @@
 {
-  "name": "Picklematcher",
-  "short_name": "Picklematcher",
+  "name": "Picklematcher A",
+  "short_name": "Picklematcher A",
   "description": "Fair pickleball pairings for a group, in seconds.",
   "start_url": "./",
   "display": "standalone",

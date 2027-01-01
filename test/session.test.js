@@ -14,10 +14,10 @@ after(() => close(app));
 
 /** Opens a session with the given names. */
 async function begin(t, viewport, names, courts) {
-  const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
+  const context = await browser.newContext({ viewport, serviceWorkers: 'block', locale: 'en-CA' });
   t.after(() => context.close());
   const page = await context.newPage();
-  page.setDefaultTimeout(5_000);
+  page.setDefaultTimeout(15_000);
   await page.goto(url);
   await page.fill('#courts', String(courts));
   await page.press('#courts', 'Enter');

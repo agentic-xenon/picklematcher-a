@@ -15,6 +15,7 @@ Fair pickleball pairings for a group that has just turned up at the courts. Set 
 - Add someone just for today or keep them in the group; copy the group or save it as a file
 - Reshuffle a round, or swap two players, with undo
 - Reads rounds aloud, three text sizes, past sessions
+- French (Quebec) and English: follows the device, and switches at any time
 - Installable, and works offline after the first visit
 
 ## Run
@@ -35,12 +36,16 @@ The app has no dependencies and no build step. `playwright-core` is only used by
 
 - `public/engine.js`: pairing logic, pure functions, covered by `test/`
 - `public/group.js`: reads names from pasted text and files
+- `public/i18n.js`: every word on screen or read aloud, English and French side by side
 - `public/app.js`: screens, state and events
 - `public/sw.js`: offline cache
 - `public/fonts/`: Archivo, self-hosted under the SIL Open Font License
 - `testing/chrome.js`: starts and stops the app and Chrome for each test file
 - `test/group.test.js`: the saved group, backup and older data
 - `test/session.test.js`: plays through a session in Chrome
-- `test/layout.test.js`: checks every screen for cropped or overlapping controls on narrow screens and with enlarged text
+- `test/language.test.js`: the word list, switching language, sorting, files and voices
+- `test/layout-*.test.js`: every screen in each language, checked for cropped, overlapping or untranslated text on narrow screens, a tablet and with enlarged text
+- `test/board-*.test.js`: the board and the full-screen sign at many text sizes, with long names
+- `testing/layout.js`, `testing/checks.js`: what those two share
 
 Everything is stored in the browser's `localStorage`. Nothing is sent to a server, so sessions do not sync between devices.

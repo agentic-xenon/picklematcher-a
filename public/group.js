@@ -4,7 +4,8 @@ import { parseNames } from './engine.js';
 /** "Jo Anne", "jo anne" and " JoAnne" are the same person. */
 export const sameName = (name) => name.normalize('NFC').replace(/\s+/g, '').toLowerCase();
 
-const HEADING = /^(first|full|player|last)?[ _-]*(names?|players?)$/i;
+/** A first row that titles the column, in English or French. */
+const HEADING = /^((first|full|player|last)?[ _-]*(names?|players?)|(pr[ée])?noms?( (complets?|de famille|et pr[ée]noms?|des? joueu(r|se)s?))?|joueu(r|se)s?)$/i;
 
 /** First cell of a line from a spreadsheet, with or without quotes. */
 function firstCell(line, separator) {
@@ -18,7 +19,7 @@ export function namesFromFile(text) {
   // A single line is a list written across, not a table with one row.
   if (lines.length === 1 && !lines[0].includes('"')) return parseNames(lines[0].replace(/\t/g, ','));
   const cells = lines.map((l) => firstCell(l, /[,;\t]/)).flatMap((c) => parseNames(c));
-  return HEADING.test(cells[0] ?? '') ? cells.slice(1) : cells;
+  return HEADING.test((cells[0] ?? '').normalize('NFC')) ? cells.slice(1) : cells;
 }
 
 /** Names from pasted text. Cells copied from a spreadsheet are separated by tabs: keep the first. */

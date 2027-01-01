@@ -1,8 +1,9 @@
 import { courtsInUse, generateRound, joinCredit, perCourt, signature, swapPlayers, tally } from './engine.js';
 import { compare, decode, namesFromFile, namesFromPaste, sameName } from './group.js';
+import { LANGUAGES, detect, frenchVoice, getLang, locale, setLang, t } from './i18n.js';
 
 const KEY = 'picklematcher.design-a';
-const MODES = { doubles: 'Doubles', singles: 'Singles' };
+const MODES = ['doubles', 'singles'];
 const SIZES = { normal: 1, large: 1.45, xl: 1.9 };
 const MAX_PLAYERS = 80;
 const MAX_COURTS = 20;
@@ -21,14 +22,15 @@ const canSpeak = 'speechSynthesis' in window;
 // ---------- State ----------
 
 const store = load();
+setLang(store.lang ?? detect(navigator.language)); // `lang` is only saved once someone chooses
 let swapping = null; // { first: id | null } while the organiser is swapping two players
-let undo = null; // { label, run, fresh }
+let undo = null; // { label, run, fresh }. Labels and notices are functions, so they follow the language.
 let undoTimer;
 let signFor = null;
 let signTimer;
 let page = 'organise'; // what the sheet shows: organise | players | add | group | import
 let inside = false; // the page was opened from Organise, so it goes back there
-let notice = ''; // result of the last group change, shown on the group page
+let notice = null; // () => result of the last group change, shown on the group page
 let groupUndo = []; // { label, run, whole } for removals and replacements, newest last
 let sheetOpen = false;
 let order = []; // people in the sheet keep their places while names are typed
@@ -104,22 +106,22 @@ function setCount(owner, count) {
   while (owner.players.length < count) addPlayer(owner);
   while (owner.players.length > count) dropPlayer(owner, owner.players.at(-1).id);
 }
-const labels = (owner) => new Map(owner.players.map((p, i) => [p.id, p.name.trim() || `Player ${i + 1}`]));
+const labels = (owner) => new Map(owner.players.map((p, i) => [p.id, p.name.trim() || t('playerNumber', { number: i + 1 })]));
 
 const route = () => location.hash.slice(1).split('/');
 const session = () => (route()[0] === 'session' ? store.sessions.find((s) => s.id === route()[1]) : undefined);
 const owner = () => session() ?? store.draft;
 const active = (s) => s.players.filter((p) => p.active);
-const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const collators = Object.fromEntries(Object.keys(LANGUAGES).map((l) => [l, new Intl.Collator(l, { numeric: true, sensitivity: 'base' })]));
+const byName = (a, b) => collators[getLang()].compare(a, b);
 const alphabetical = (o) => {
   const names = labels(o);
-  return o.players.map((p) => p.id).sort((a, b) => collator.compare(names.get(a), names.get(b)));
+  return o.players.map((p) => p.id).sort((a, b) => byName(names.get(a), names.get(b)));
 };
 const isLatest = (s) => s.view === s.rounds.length - 1;
 const canPlay = (s) => courtsInUse(active(s).length, s.courts, s.mode) > 0;
-const and = (list) => list.join(' and ');
+const two = ([a, b]) => t('two', { a, b });
 
 /** Where one person is in a round. Undefined if they are not in it at all. */
 function place(s, id) {
@@ -142,53 +144,59 @@ const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><p
 /** Court colours repeat after eight. The number is always there, so colour is never the only cue. */
 const hue = (court) => `c${((court - 1) % 8) + 1}`;
 
-const when = (s) => new Date(s.created).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
-const summary = (s) => `${MODES[s.mode]}, ${plural(s.players.length, 'player')}, ${plural(s.rounds.length, 'round')}`;
+const when = (s) => new Date(s.created).toLocaleString(locale(), { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+const summary = (s) => [t(s.mode), t('playerCount', { n: s.players.length }), t('roundCount', { n: s.rounds.length })].join(', ');
 
-const stepper = (id, label, value, max) => `
-  <div class="count"><label for="${id}">${label}</label>
+const stepper = (id, what, value, max) => `
+  <div class="count"><label for="${id}">${t(what)}</label>
     <div class="stepper">
-      <button type="button" data-step="-1" data-for="${id}" aria-label="Fewer ${label.toLowerCase()}">${icon('minus')}</button>
+      <button type="button" data-step="-1" data-for="${id}" aria-label="${t(what === 'courts' ? 'fewerCourts' : 'fewerPlayers')}">${icon('minus')}</button>
       <input id="${id}" data-count type="number" inputmode="numeric" min="${id === 'players' ? 0 : 1}" max="${max}" value="${value}">
-      <button type="button" data-step="1" data-for="${id}" aria-label="More ${label.toLowerCase()}">${icon('plus')}</button>
+      <button type="button" data-step="1" data-for="${id}" aria-label="${t(what === 'courts' ? 'moreCourts' : 'morePlayers')}">${icon('plus')}</button>
     </div></div>`;
 
-function sums(d) {
+/** Who plays and who rests, and whether every court gets used. */
+function sums(d, each = '') {
   const n = active(d).length;
   const used = courtsInUse(n, d.courts, d.mode);
   const need = perCourt(d.mode);
   const resting = n - used * need;
-  if (!used) return [`${plural(need - n, 'more player')} needed`, ''];
-  return [resting ? `${used * need} play, ${resting} ${resting === 1 ? 'rests' : 'rest'}` : `All ${n} play`, used < d.courts ? `Enough players for ${used} of ${d.courts} courts.` : ''];
+  if (!used) return [t('needMore', { n: need - n }), ''];
+  return [resting ? t(`somePlay${each}`, { playing: used * need, n: resting }) : t(`allPlay${each}`, { n }), used < d.courts ? t('courtsFilled', { n: used, courts: d.courts }) : ''];
 }
 /** The courts as the players will see them: lit if there are enough people, hollow if not. */
 function plan(d) {
   const used = courtsInUse(active(d).length, d.courts, d.mode);
   const tiles = Array.from({ length: d.courts }, (_, i) => `<span class="tile ${i < used ? hue(i + 1) : 'off'}">${i + 1}</span>`).join('');
-  const [main, extra] = sums(d);
-  return `<div class="tiles" aria-hidden="true">${tiles}</div><p><b>${main}${used ? ' each round' : ''}.</b> ${extra}</p>`;
+  const [main, extra] = sums(d, 'Each');
+  return `<div class="tiles" aria-hidden="true">${tiles}</div><p><b>${main}.</b> ${extra}</p>`;
 }
 
-const modes = (d) => `<fieldset class="seg" aria-label="Game type">${Object.entries(MODES).map(([k, v]) => `<label><input type="radio" name="mode" value="${k}" ${d.mode === k ? 'checked' : ''}>${v}</label>`).join('')}</fieldset>`;
+/** On the opening screen: one tap to the other language, named in that language. */
+const otherLanguage = () => {
+  const other = getLang() === 'fr' ? 'en' : 'fr';
+  return `<button class="ghost" id="lang" data-act="lang" data-id="${other}" lang="${other}">${LANGUAGES[other]}</button>`;
+};
+const modes = (d) => `<fieldset class="seg" aria-label="${t('gameType')}">${MODES.map((k) => `<label><input type="radio" name="mode" value="${k}" ${d.mode === k ? 'checked' : ''}>${t(k)}</label>`).join('')}</fieldset>`;
 function startBar() {
   const recent = store.sessions[0];
   const back = recent && Date.now() - recent.created < RESUME_HOURS * 36e5;
-  return `<div class="foot" id="foot">${back ? `<button class="go quiet other" data-act="open" data-id="${recent.id}">Back to round ${recent.view + 1}</button>` : ''}<button class="go" id="start" data-act="start">Start round 1</button></div>`;
+  return `<div class="foot" id="foot">${back ? `<button class="go quiet other" data-act="open" data-id="${recent.id}">${t('backToRound', { round: recent.view + 1 })}</button>` : ''}<button class="go" id="start" data-act="start">${t('startRound')}</button></div>`;
 }
 const setupView = () => (hasGroup() ? groupSetup(store.draft) : numberSetup(store.draft));
 
 /** No group yet: start with numbers, or save the names once. */
 function numberSetup(d) {
   return `<main class="setup">
-    <header class="top"><h1>Picklematcher</h1>${store.sessions.length ? '<button class="ghost" data-act="history">Past sessions</button>' : ''}</header>
+    <header class="top"><h1>Picklematcher</h1>${otherLanguage()}${store.sessions.length ? `<button class="ghost" data-act="history">${t('pastSessions')}</button>` : ''}</header>
     <div class="form">
       ${modes(d)}
-      ${stepper('courts', 'Courts', d.courts, MAX_COURTS)}
-      ${stepper('players', 'Players', d.players.length, MAX_PLAYERS)}
+      ${stepper('courts', 'courts', d.courts, MAX_COURTS)}
+      ${stepper('players', 'players', d.players.length, MAX_PLAYERS)}
       <div class="plan" id="plan" aria-live="polite"></div>
-      <section class="offer"><h2>Same people most weeks?</h2>
-        <p>Save their names once. Each week, untick who is missing.</p>
-        <div class="ways"><button class="way" data-act="import">Paste a list</button><button class="way" data-act="file">Choose a file</button><button class="way" data-act="group">Type names</button></div></section>
+      <section class="offer"><h2>${t('samePeople')}</h2>
+        <p>${t('saveOnce')}</p>
+        <div class="ways"><button class="way" data-act="import">${t('pasteList')}</button><button class="way" data-act="file">${t('chooseFile')}</button><button class="way" data-act="group">${t('typeNames')}</button></div></section>
     </div>
     ${startBar()}
   </main>`;
@@ -203,12 +211,12 @@ function groupSetup(d) {
   const byId = new Map(d.players.map((p) => [p.id, p]));
   const list = alphabetical(d);
   return `<main class="setup ready">
-    <header class="top"><div class="tally" role="status"><h1><span id="here"></span> here</h1><p id="sums"></p></div>
-      <button class="ghost organise" data-act="organise">Organise</button></header>
-    <div class="prep">${modes(d)}${stepper('courts', 'Courts', d.courts, MAX_COURTS)}</div>
-    <div class="prep tools"><button class="way" data-act="tickall">Tick all</button><button class="way" data-act="untickall">Untick all</button><button class="way" data-act="add">Add player</button></div>
-    <div class="stage"><ul class="dir" data-n="${list.length}" aria-label="Who is here">${list.map((id, i) => `<li><button class="person" role="checkbox" style="--i:${i}" data-act="tick" data-id="${id}">
-      <span class="tile">${icon('tick')}</span><span class="who"><b data-fit>${esc(names.get(id))}</b>${byId.get(id).guest ? '<small>today</small>' : ''}</span></button></li>`).join('')}</ul></div>
+    <header class="top"><div class="tally" role="status"><h1 id="tally"></h1><p id="sums"></p></div>
+      ${otherLanguage()}<button class="ghost organise" data-act="organise">${t('organise')}</button></header>
+    <div class="prep">${modes(d)}${stepper('courts', 'courts', d.courts, MAX_COURTS)}</div>
+    <div class="prep tools"><button class="way" data-act="tickall">${t('tickAll')}</button><button class="way" data-act="untickall">${t('untickAll')}</button><button class="way" data-act="add">${t('addPlayer')}</button></div>
+    <div class="stage"><ul class="dir" data-n="${list.length}" aria-label="${t('whoIsHere')}">${list.map((id, i) => `<li><button class="person" role="checkbox" style="--i:${i}" data-act="tick" data-id="${id}">
+      <span class="tile">${icon('tick')}</span><span class="who"><b data-fit>${esc(names.get(id))}</b>${byId.get(id).guest ? `<small>${t('today')}</small>` : ''}</span></button></li>`).join('')}</ul></div>
     ${startBar()}
   </main>`;
 }
@@ -225,8 +233,9 @@ function refreshSetup() {
     return;
   }
   const n = active(d).length;
-  $('#here').textContent = n;
-  $('#sums').textContent = `${d.players.length - n ? `${d.players.length - n} missing. ` : ''}${sums(d)[0]}`;
+  $('#tally').innerHTML = t('here', { n, shown: `<span id="here">${n}</span>` });
+  const missing = d.players.length - n;
+  $('#sums').textContent = missing ? t('missing', { n: missing, sums: sums(d)[0] }) : sums(d)[0];
   $('[data-act=tickall]').disabled = n === d.players.length;
   $('[data-act=untickall]').disabled = !n;
   for (const p of d.players) $(`.dir [data-id="${p.id}"]`).setAttribute('aria-checked', p.active);
@@ -234,11 +243,11 @@ function refreshSetup() {
 
 function historyView() {
   return `<main class="setup">
-    <header class="top"><h1>Past sessions</h1><button class="ghost" data-act="home">New session</button></header>
+    <header class="top"><h1>${t('pastSessions')}</h1><button class="ghost" data-act="home">${t('newSession')}</button></header>
     ${store.sessions.length
       ? `<ul class="history">${store.sessions.map((s) => `<li><button class="line" data-act="open" data-id="${s.id}"><span><b>${esc(when(s))}</b><small>${summary(s)}</small></span>${icon('next')}</button></li>`).join('')}</ul>
-        <div class="form"><button class="line danger" data-act="clear"><b>Delete all sessions and names</b></button></div>`
-      : '<div class="form"><p>Sessions you start will be listed here.</p></div>'}
+        <div class="form"><button class="line danger" data-act="clear"><b>${t('deleteAll')}</b></button></div>`
+      : `<div class="form"><p>${t('noSessions')}</p></div>`}
   </main>`;
 }
 
@@ -247,11 +256,12 @@ function directory(s, names) {
   const rows = alphabetical(s).map((id) => [id, place(s, id)]).filter(([, p]) => p);
   return `<ul class="dir" data-n="${rows.length}">${rows.map(([id, p], i) => {
     const name = esc(names.get(id));
-    const who = p.court ? (p.partner.length ? `with ${esc(names.get(p.partner[0]))}` : `against ${esc(names.get(p.against[0]))}`) : '';
-    const tile = p.court ?? (p.rest ? 'Rest' : 'Next');
-    const say = p.court ? `court ${p.court}, ${who}` : p.rest ? 'resting this round' : 'playing from the next round';
-    return `<li><button class="person" style="--i:${i}" data-act="person" data-id="${id}" aria-label="${name}, ${say}" ${chosen(id) ? 'aria-pressed="true"' : ''}>
-      <span class="tile ${p.court ? hue(p.court) : 'off'}" data-fit="line">${tile}</span><span class="who"><b data-fit>${name}</b>${who ? `<small data-fit>${who}</small>` : ''}</span></button></li>`;
+    const who = p.court ? esc(names.get(p.partner[0] ?? p.against[0])) : '';
+    const paired = p.partner?.length;
+    const tile = p.court ?? t(p.rest ? 'rest' : 'next');
+    const say = p.court ? t(paired ? 'sayWith' : 'sayAgainst', { name, court: p.court, other: who }) : t(p.rest ? 'sayResting' : 'sayNext', { name });
+    return `<li><button class="person" style="--i:${i}" data-act="person" data-id="${id}" aria-label="${say}" ${chosen(id) ? 'aria-pressed="true"' : ''}>
+      <span class="tile ${p.court ? hue(p.court) : 'off'}" data-fit="line">${tile}</span><span class="who"><b data-fit>${name}</b>${who ? `<small data-fit>${t(paired ? 'with' : 'against', { name: who })}</small>` : ''}</span></button></li>`;
   }).join('')}</ul>`;
 }
 
@@ -260,8 +270,8 @@ function courtSigns(s, names) {
   const round = s.rounds[s.view];
   const person = (id) => `<button class="name" data-act="person" data-id="${id}" ${chosen(id) ? 'aria-pressed="true"' : ''}><b data-fit>${esc(names.get(id))}</b></button>`;
   return `<div class="courts"><ol data-n="${round.matches.length}" data-side="${round.matches[0].teams[0].length}">${round.matches.map((m, i) => `<li class="court ${hue(i + 1)}">
-      <h2 aria-label="Court ${i + 1}">${i + 1}</h2><div class="teams">${m.teams.map((t) => `<div class="team">${t.map(person).join('')}</div>`).join('')}</div></li>`).join('')}</ol>
-    ${round.resting.length ? `<section class="resting"><h2>Rest</h2><div>${round.resting.map(person).join('')}</div></section>` : ''}</div>`;
+      <h2 aria-label="${t('courtNumber', { court: i + 1 })}">${i + 1}</h2><div class="teams">${m.teams.map((team) => `<div class="team">${team.map(person).join('')}</div>`).join('')}</div></li>`).join('')}</ol>
+    ${round.resting.length ? `<section class="resting"><h2>${t('rest')}</h2><div>${round.resting.map(person).join('')}</div></section>` : ''}</div>`;
 }
 const chosen = (id) => swapping?.first === id || (signFor === id && split.matches);
 
@@ -272,22 +282,22 @@ function sessionView(s) {
   // On a propped-up tablet the controls share the top bar, so the board gets the height.
   const bar = `<div class="foot" id="foot">${foot(s, names)}</div>`;
   return `<main class="round ${latest ? '' : 'old'} ${both ? 'both' : ''} ${flip && !calm.matches ? 'flip' : ''}">
-    <header class="top"><h1>Round ${s.view + 1}${latest ? '' : ' <small>Finished</small>'}</h1>
-      ${s.rounds.length > 1 ? `<nav aria-label="Rounds"><button class="ghost sq" data-act="prev" aria-label="Previous round" ${s.view ? '' : 'disabled'}>${icon('back')}</button><button class="ghost sq" data-act="next" aria-label="Next round" ${latest ? 'disabled' : ''}>${icon('next')}</button></nav>` : ''}
-      <button class="ghost organise" data-act="organise">Organise</button>${both ? bar : ''}</header>
+    <header class="top"><h1>${t('roundNumber', { round: s.view + 1 })}${latest ? '' : ` <small>${t('finished')}</small>`}</h1>
+      ${s.rounds.length > 1 ? `<nav aria-label="${t('rounds')}"><button class="ghost sq" data-act="prev" aria-label="${t('previousRound')}" ${s.view ? '' : 'disabled'}>${icon('back')}</button><button class="ghost sq" data-act="next" aria-label="${t('nextRound')}" ${latest ? 'disabled' : ''}>${icon('next')}</button></nav>` : ''}
+      <button class="ghost organise" data-act="organise">${t('organise')}</button>${both ? bar : ''}</header>
     <div class="stage">${both || store.view === 'names' ? directory(s, names) : ''}${both || store.view === 'courts' ? courtSigns(s, names) : ''}</div>
     ${both ? '' : bar}
   </main>`;
 }
 
 function foot(s, names) {
-  if (swapping) return `<p class="ask" role="status">${swapping.first ? `Tap who swaps with ${esc(names.get(swapping.first))}` : 'Tap the first player to swap'}</p><button class="go quiet" data-act="cancel">Cancel</button>`;
-  const [other, label] = store.view === 'names' ? ['courts', 'By court'] : ['names', 'By name'];
+  if (swapping) return `<p class="ask" role="status">${swapping.first ? t('swapWith', { name: esc(names.get(swapping.first)) }) : t('swapFirst')}</p><button class="go quiet" data-act="cancel">${t('cancel')}</button>`;
+  const [other, label] = store.view === 'names' ? ['courts', t('byCourt')] : ['names', t('byName')];
   const seg = split.matches ? '' : `<button class="go quiet other" data-act="view" data-id="${other}">${label}</button>`;
-  if (!isLatest(s)) return `${seg}<button class="go" data-act="latest">Go to round ${s.rounds.length}</button>`;
-  if (undo?.fresh) return `${seg}<button class="go quiet" data-act="undo">${undo.label}</button>`;
-  if (!canPlay(s)) return `${seg}<p class="ask">${plural(perCourt(s.mode), 'player')} needed for a new round</p>`;
-  return `${seg}<button class="go" data-act="new">New round</button>`;
+  if (!isLatest(s)) return `${seg}<button class="go" data-act="latest">${t('goToRound', { round: s.rounds.length })}</button>`;
+  if (undo?.fresh) return `${seg}<button class="go quiet" data-act="undo">${undo.label()}</button>`;
+  if (!canPlay(s)) return `${seg}<p class="ask">${t('playersNeeded', { n: perCourt(s.mode) })}</p>`;
+  return `${seg}<button class="go" data-act="new">${t('newRound')}</button>`;
 }
 
 /** One player's sign. The tile they tapped grows into this. */
@@ -296,82 +306,84 @@ function signView(s, id) {
   const p = place(s, id);
   const n = (x) => esc(names.get(x));
   sign.className = p.court ? (isLatest(s) ? hue(p.court) : 'past') : 'off';
-  sign.setAttribute('aria-label', `${names.get(id)}, ${p.court ? `court ${p.court}` : p.rest ? 'rest' : 'next round'}`);
+  sign.setAttribute('aria-label', t(p.court ? 'signCourt' : p.rest ? 'signRest' : 'signNext', { name: names.get(id), court: p.court }));
   const others = p.rest ? s.rounds[s.view].resting.filter((x) => x !== id) : [];
   return `<div class="sign ${p.court ? '' : 'wide'}">
     <h2 class="me" data-fit>${n(id)}</h2>
-    ${p.court ? `<p class="where"><span>${isLatest(s) ? '' : `Round ${s.view + 1}<br>`}Court</span><b>${p.court}</b></p>` : `<p class="where word"><b data-fit>${p.rest ? 'Rest' : 'Next round'}</b></p>`}
-    <dl>${p.partner?.length ? `<div><dt>with</dt><dd data-fit>${n(p.partner[0])}</dd></div>` : ''}
-      ${p.court ? `<div><dt>against</dt><dd>${p.against.map((x) => `<span data-fit>${n(x)}</span>`).join('')}</dd></div>` : ''}
-      ${others.length ? `<div><dt>also resting</dt><dd class="many">${others.map(n).join(', ')}</dd></div>` : ''}
-      ${p.next ? '<div><dt>You join when the next round starts.</dt></div>' : ''}</dl>
-    <div class="signfoot"><button class="go" data-act="closesign">${split.matches ? 'All courts' : store.view === 'names' ? 'All names' : 'All courts'}</button>
-      ${isLatest(s) && !p.next ? `<button class="go quiet" data-act="swapfrom" data-id="${id}">Swap</button>` : ''}</div>
+    ${p.court ? `<p class="where"><span>${isLatest(s) ? '' : `${t('roundNumber', { round: s.view + 1 })}<br>`}${t('court')}</span><b data-fit="line">${p.court}</b></p>` : `<p class="where word"><b data-fit="words">${t(p.rest ? 'rest' : 'comingRound')}</b></p>`}
+    <dl>${p.partner?.length ? `<div><dt>${t('withLabel')}</dt><dd data-fit>${n(p.partner[0])}</dd></div>` : ''}
+      ${p.court ? `<div><dt>${t('againstLabel')}</dt><dd>${p.against.map((x) => `<span data-fit>${n(x)}</span>`).join('')}</dd></div>` : ''}
+      ${others.length ? `<div><dt>${t('alsoResting')}</dt><dd class="many">${others.map(n).join(', ')}</dd></div>` : ''}
+      ${p.next ? `<div><dt>${t('youJoin')}</dt></div>` : ''}</dl>
+    <div class="signfoot"><button class="go" data-act="closesign">${t(!split.matches && store.view === 'names' ? 'allNames' : 'allCourts')}</button>
+      ${isLatest(s) && !p.next ? `<button class="go quiet" data-act="swapfrom" data-id="${id}">${t('swap')}</button>` : ''}</div>
   </div>`;
 }
 
-const textSize = () => `<div class="line sizes"><b>Text size</b><div class="seg" role="group" aria-label="Text size">${[['normal', 'Normal'], ['large', 'Large'], ['xl', 'Extra large']].map(([k, v]) => `<button data-act="text" data-id="${k}" aria-label="${v}" aria-pressed="${store.text === k}">A</button>`).join('')}</div></div>`;
-const sheetTop = (title, back = inside) => `<div class="top"><h2 id="sheet-title" tabindex="-1">${title}</h2><button class="ghost" data-act="${back ? 'organise' : 'close'}">${back ? 'Back' : 'Done'}</button></div>`;
+const languages = () => `<div class="line sizes"><b>${t('language')}</b><div class="seg" role="group" aria-label="${t('language')}">${Object.entries(LANGUAGES).map(([k, v]) => `<button class="word" data-act="lang" data-id="${k}" lang="${k}" aria-pressed="${getLang() === k}">${v}</button>`).join('')}</div></div>`;
+const textSize = () => `<div class="line sizes"><b>${t('textSize')}</b><div class="seg" role="group" aria-label="${t('textSize')}">${[['normal', 'textNormal'], ['large', 'textLarge'], ['xl', 'textXl']].map(([k, v]) => `<button data-act="text" data-id="${k}" aria-label="${t(v)}" aria-pressed="${store.text === k}">A</button>`).join('')}</div></div>`;
+const sheetTop = (title, back = inside) => `<div class="top"><h2 id="sheet-title" tabindex="-1">${title}</h2><button class="ghost" data-act="${back ? 'organise' : 'close'}">${t(back ? 'back' : 'done')}</button></div>`;
 
 /** Organise, before a session starts: everything about the saved group that is not needed weekly. */
 function organiseSetupView() {
-  return `${sheetTop('Organise', false)}
+  return `${sheetTop(t('organise'), false)}
   <div class="form">
-    <h3>Your group</h3>
-    <button class="line" data-act="group"><span><b>Edit group</b><small>${plural(group().length, 'name')}${store.draft.pairs.length ? `, ${plural(store.draft.pairs.length, 'fixed pair')}` : ''}</small></span>${icon('next')}</button>
-    <button class="line" data-act="import"><b>Import names</b>${icon('next')}</button>
-    <h3>Move or back up</h3>
-    <button class="line" data-act="copy"><b>Copy the list</b></button>
-    <button class="line" data-act="download"><b>Save as a file</b></button>
-    <p class="note" id="done" role="status">Names stay on this device. Keep a copy in case the browser clears them.</p>
-    <h3>Display</h3>
+    <h3>${t('yourGroup')}</h3>
+    <button class="line" data-act="group"><span><b>${t('editGroup')}</b><small>${[t('nameCount', { n: group().length }), store.draft.pairs.length && t('pairCount', { n: store.draft.pairs.length })].filter(Boolean).join(', ')}</small></span>${icon('next')}</button>
+    <button class="line" data-act="import"><b>${t('importNames')}</b>${icon('next')}</button>
+    <h3>${t('backUp')}</h3>
+    <button class="line" data-act="copy"><b>${t('copyList')}</b></button>
+    <button class="line" data-act="download"><b>${t('saveFile')}</b></button>
+    <p class="note" id="done" role="status">${t('staysHere')}</p>
+    <h3>${t('display')}</h3>
+    ${languages()}
     ${textSize()}
-    <h3>Sessions</h3>
-    <button class="line" data-act="history"><b>Past sessions</b>${icon('next')}</button>
+    <h3>${t('sessions')}</h3>
+    <button class="line" data-act="history"><b>${t('pastSessions')}</b>${icon('next')}</button>
   </div>`;
 }
 
 /** One person who is not in the list yet. */
 function addView() {
-  return `${sheetTop('Add player', false)}
+  return `${sheetTop(t('addPlayer'), false)}
   <form class="form newcomer" data-form="new">
-    <label for="new-name">Name</label><input class="field" id="new-name" name="name" maxlength="30" autocomplete="off" required>
-    <p class="note" id="done" role="status">Keep them in the group if they will be back.</p>
-    <button class="go" value="today">Just today</button><button class="go line2" value="group">Keep in group</button>
+    <label for="new-name">${t('name')}</label><input class="field" id="new-name" name="name" maxlength="30" autocomplete="off" required>
+    <p class="note" id="done" role="status">${t('keepHint')}</p>
+    <button class="go" value="today">${t('justToday')}</button><button class="go line2" value="group">${t('keepInGroup')}</button>
   </form>`;
 }
 
 function importView() {
   const add = hasGroup();
-  return `${sheetTop(add ? 'Import names' : 'Save your group')}
+  return `${sheetTop(t(add ? 'importNames' : 'saveYourGroup'))}
   <div class="form">
-    <button class="way file" data-act="file">Choose a file</button>
-    <label for="paste">Or paste names, one per line.</label>
+    <button class="way file" data-act="file">${t('chooseFile')}</button>
+    <label for="paste">${t('orPaste')}</label>
     <textarea class="field" id="paste" placeholder="Ana&#10;Ben&#10;Carla" autocomplete="off" spellcheck="false"></textarea>
     <p class="note" id="found" role="status"></p>
-    <button class="go" data-act="merge">${add ? 'Add to group' : 'Save group'}</button>
-    ${add ? '<button class="go line2" data-act="replace">Replace group</button>' : ''}
+    <button class="go" data-act="merge">${t(add ? 'addToGroup' : 'saveGroup')}</button>
+    ${add ? `<button class="go line2" data-act="replace">${t('replaceGroup')}</button>` : ''}
   </div>`;
 }
 function refreshImport() {
   const { fresh, known } = compare(group().map((p) => p.name), namesFromPaste($('#paste').value));
   const total = fresh.length + known;
-  $('#found').textContent = !total ? 'A text or CSV file works. In a table, the first column is used.' : `${plural(total, 'name')}.${known ? ` ${known} repeated or already in the group.` : ''}`;
+  $('#found').textContent = !total ? t('fileHint') : [t('found', { n: total }), known && t('foundKnown', { n: known })].filter(Boolean).join(' ');
   for (const act of ['merge', 'replace']) if ($(`[data-act=${act}]`)) $(`[data-act=${act}]`).disabled = !total;
 }
 
 function pairsView(o, free) {
   const names = labels(o);
   const options = (first) => `<option value="">${first}</option>${free.map((p) => `<option value="${p.id}">${esc(names.get(p.id))}</option>`).join('')}`;
-  return o.mode === 'singles' ? '' : `<details id="d-pairs"><summary>Fixed pairs${o.pairs.length ? ` (${o.pairs.length})` : ''}</summary><p>These two always play on the same team${o.rounds ? '' : ', every week'}.</p>
-      <ul class="pairs">${o.pairs.map((pair, i) => `<li><span>${and(pair.map((id) => esc(names.get(id))))}</span><button class="sq" data-act="unpair" data-id="${i}" aria-label="Separate ${and(pair.map((id) => esc(names.get(id))))}">${icon('close')}</button></li>`).join('')}</ul>
-      ${free.length > 1 ? `<form class="pick" data-form="pair"><select class="field" name="a" aria-label="First player" required>${options('Player')}</select><select class="field" name="b" aria-label="Second player" required>${options('Partner')}</select><button class="go">Pair</button></form>` : ''}</details>`;
+  return o.mode === 'singles' ? '' : `<details id="d-pairs"><summary>${o.pairs.length ? t('fixedPairsCount', { n: o.pairs.length }) : t('fixedPairs')}</summary><p>${t(o.rounds ? 'pairsToday' : 'pairsWeekly')}</p>
+      <ul class="pairs">${o.pairs.map((pair, i) => `<li><span>${two(pair.map((id) => esc(names.get(id))))}</span><button class="sq" data-act="unpair" data-id="${i}" aria-label="${t('separate', { a: esc(names.get(pair[0])), b: esc(names.get(pair[1])) })}">${icon('close')}</button></li>`).join('')}</ul>
+      ${free.length > 1 ? `<form class="pick" data-form="pair"><select class="field" name="a" aria-label="${t('firstPlayer')}" required>${options(t('player'))}</select><select class="field" name="b" aria-label="${t('secondPlayer')}" required>${options(t('partner'))}</select><button class="go">${t('pair')}</button></form>` : ''}</details>`;
 }
 /** Two people with one name cannot tell which row is theirs. */
 function sameNames(players) {
   const seen = players.map((p) => sameName(p.name)).filter(Boolean);
   const twice = players.find((p) => p.name.trim() && seen.filter((n) => n === sameName(p.name)).length > 1);
-  return twice ? `<p class="note"><b>Two players are called ${esc(twice.name.trim())}.</b> Add an initial so they can tell which is theirs.</p>` : '';
+  return twice ? `<p class="note"><b>${t('sameName', { name: esc(twice.name.trim()) })}</b> ${t('sameNameHint')}</p>` : '';
 }
 
 /** The lasting list: rename, remove, pairs. */
@@ -383,41 +395,42 @@ function groupView() {
   const partner = (id) => d.mode !== 'singles' && d.pairs.find((pair) => pair.includes(id))?.find((x) => x !== id);
   const at = new Map(order.map((id, i) => [id, i]));
   members.sort((a, b) => (at.get(a.id) ?? -1) - (at.get(b.id) ?? -1));
-  return `${sheetTop(`Your group <span id="size">${members.length || ''}</span>`)}
-  ${notice || groupUndo.length ? `<div class="notice" role="status"><span>${esc(notice || groupUndo.at(-1).label)}</span>${groupUndo.length ? '<button class="ghost" data-act="regroup">Undo</button>' : ''}</div>` : ''}
+  return `${sheetTop(`${t('yourGroup')} <span id="size">${members.length || ''}</span>`)}
+  ${notice || groupUndo.length ? `<div class="notice" role="status"><span>${esc((notice ?? groupUndo.at(-1).label)())}</span>${groupUndo.length ? `<button class="ghost" data-act="regroup">${t('undo')}</button>` : ''}</div>` : ''}
   <div class="form">
-    <form class="addrow" data-form="member"><input class="field" name="name" placeholder="Add a name" aria-label="New name" maxlength="30" autocomplete="off" enterkeyhint="enter"><button class="go">Add</button></form>
+    <form class="addrow" data-form="member"><input class="field" name="name" placeholder="${t('addName')}" aria-label="${t('newName')}" maxlength="30" autocomplete="off" enterkeyhint="enter"><button class="go">${t('add')}</button></form>
     ${sameNames(members)}
-    ${members.length ? pairsView(d, members.filter((p) => !paired.has(p.id))) : '<p class="note">Everyone you add is saved for next time.</p>'}
+    ${members.length ? pairsView(d, members.filter((p) => !paired.has(p.id))) : `<p class="note">${t('savedForNext')}</p>`}
     <ul class="people">${members.map((p) => {
       const label = esc(p.name.trim());
-      return `<li><div><input class="field" data-name="${p.id}" value="${esc(p.name)}" aria-label="Name for ${label}" maxlength="30" autocomplete="off" enterkeyhint="next">${partner(p.id) ? `<small>with ${esc(names.get(partner(p.id)))}</small>` : ''}</div>
-        <button class="sq" data-act="remove" data-id="${p.id}" aria-label="Remove ${label}">${icon('close')}</button></li>`;
+      return `<li><div><input class="field" data-name="${p.id}" value="${esc(p.name)}" aria-label="${t('nameFor', { name: label })}" maxlength="30" autocomplete="off" enterkeyhint="next">${partner(p.id) ? `<small>${t('with', { name: esc(names.get(partner(p.id))) })}</small>` : ''}</div>
+        <button class="sq" data-act="remove" data-id="${p.id}" aria-label="${t('remove', { name: label })}">${icon('close')}</button></li>`;
     }).join('')}</ul>
-    ${members.length ? '<button class="line danger" data-act="disband"><b>Delete this group</b></button>' : ''}
+    ${members.length ? `<button class="line danger" data-act="disband"><b>${t('deleteGroup')}</b></button>` : ''}
   </div>`;
 }
 
 function organiseView(s) {
   const latest = isLatest(s);
   const toggle = (key, label) => `<label class="line check"><b>${label}</b><input type="checkbox" data-pref="${key}" ${store[key] ? 'checked' : ''}></label>`;
-  return `<div class="top"><h2 id="sheet-title" tabindex="-1">Organise</h2><button class="ghost" data-act="close">Done</button></div>
+  return `<div class="top"><h2 id="sheet-title" tabindex="-1">${t('organise')}</h2><button class="ghost" data-act="close">${t('done')}</button></div>
   <div class="form">
-    <button class="line" data-act="players"><span><b>Players</b><small>${active(s).length} here${s.players.length > active(s).length ? `, ${s.players.length - active(s).length} away` : ''}</small></span>${icon('next')}</button>
-    ${stepper('live-courts', 'Courts', s.courts, MAX_COURTS)}
-    <p class="note">Players and courts change from the next round.${latest ? ' To use them now, reshuffle.' : ''}</p>
-    ${latest ? `<h3>Round ${s.view + 1}</h3>
-    ${undo ? `<button class="line" data-act="undo"><b>${undo.label}</b></button>` : ''}
-    <button class="line" data-act="swap"><b>Swap two players</b></button>
-    <button class="line" data-act="reshuffle" ${canPlay(s) ? '' : 'disabled'}><b>Reshuffle</b></button>` : `<h3>Round ${s.view + 1}</h3>`}
-    ${canSpeak ? `<button class="line" data-act="speak"><b>Read aloud</b></button>` : ''}
-    <h3>Display</h3>
+    <button class="line" data-act="players"><span><b>${t('players')}</b><small>${[t('hereCount', { n: active(s).length }), s.players.length > active(s).length && t('awayCount', { n: s.players.length - active(s).length })].filter(Boolean).join(', ')}</small></span>${icon('next')}</button>
+    ${stepper('live-courts', 'courts', s.courts, MAX_COURTS)}
+    <p class="note">${t(latest ? 'changesNow' : 'changesLater')}</p>
+    ${latest ? `<h3>${t('roundNumber', { round: s.view + 1 })}</h3>
+    ${undo ? `<button class="line" data-act="undo"><b>${undo.label()}</b></button>` : ''}
+    <button class="line" data-act="swap"><b>${t('swapTwo')}</b></button>
+    <button class="line" data-act="reshuffle" ${canPlay(s) ? '' : 'disabled'}><b>${t('reshuffle')}</b></button>` : `<h3>${t('roundNumber', { round: s.view + 1 })}</h3>`}
+    ${canSpeak ? `<button class="line" data-act="speak"><b>${t('readAloud')}</b></button>` : ''}
+    <h3>${t('display')}</h3>
+    ${languages()}
     ${textSize()}
-    ${'wakeLock' in navigator ? toggle('awake', 'Keep the screen on') : ''}
-    ${canSpeak ? toggle('autoRead', 'Read new rounds aloud') : ''}
-    <h3>Sessions</h3>
-    <button class="line" data-act="home"><b>New session</b></button>
-    <button class="line" data-act="history"><b>Past sessions</b></button>
+    ${'wakeLock' in navigator ? toggle('awake', t('screenOn')) : ''}
+    ${canSpeak ? toggle('autoRead', t('autoRead')) : ''}
+    <h3>${t('sessions')}</h3>
+    <button class="line" data-act="home"><b>${t('newSession')}</b></button>
+    <button class="line" data-act="history"><b>${t('pastSessions')}</b></button>
   </div>`;
 }
 
@@ -435,23 +448,23 @@ function playersView(s) {
   const paired = new Set(s.pairs.flat());
   const others = absent(s);
   const partner = (id) => s.mode !== 'singles' && s.pairs.find((pair) => pair.includes(id))?.find((x) => x !== id);
-  return `${sheetTop(`Who is here <span>${active(s).length}</span>`, true)}
+  return `${sheetTop(`${t('whoIsHere')} <span>${active(s).length}</span>`, true)}
   <div class="form">
-    <form class="addrow ${hasGroup() ? 'two' : ''}" data-form="add"><input class="field" name="name" placeholder="Late arrival" aria-label="New player name" maxlength="30" autocomplete="off">
-      <button class="go" value="today">${hasGroup() ? 'Just today' : 'Add'}</button>${hasGroup() ? '<button class="go line2" value="group">Keep in group</button>' : ''}</form>
+    <form class="addrow ${hasGroup() ? 'two' : ''}" data-form="add"><input class="field" name="name" placeholder="${t('lateArrival')}" aria-label="${t('newPlayerName')}" maxlength="30" autocomplete="off">
+      <button class="go" value="today">${t(hasGroup() ? 'justToday' : 'add')}</button>${hasGroup() ? `<button class="go line2" value="group">${t('keepInGroup')}</button>` : ''}</form>
     ${sameNames(s.players)}
     ${pairsView(s, s.players.filter((p) => !paired.has(p.id) && p.active))}
-    ${!hasGroup() && s.players.filter((p) => p.name.trim()).length > 1 ? '<button class="line" data-act="keepnames"><span><b>Save these names as your group</b><small>Next time, just untick who is missing.</small></span></button>' : ''}
-    <p class="note" id="how">Tick anyone who turns up late. Untick anyone who leaves. Changes start next round.</p>
+    ${!hasGroup() && s.players.filter((p) => p.name.trim()).length > 1 ? `<button class="line" data-act="keepnames"><span><b>${t('keepNames')}</b><small>${t('keepNamesHint')}</small></span></button>` : ''}
+    <p class="note" id="how">${t('tickHint')}</p>
     <ul class="people">${order.map((id) => {
       const p = s.players.find((x) => x.id === id) ?? others.find((x) => `g${x.id}` === id);
       if (!p) return '';
       const here = names.has(id) && p.active;
       const label = esc(names.get(id) ?? p.name);
-      const facts = [names.has(id) && plural(games.get(id) ?? 0, 'game'), partner(id) && `with ${esc(names.get(partner(id)))}`].filter(Boolean).join(', ');
+      const facts = [names.has(id) && t('gameCount', { n: games.get(id) ?? 0 }), partner(id) && t('with', { name: esc(names.get(partner(id))) })].filter(Boolean).join(', ');
       return `<li class="${here ? '' : 'away'}">
-        <label class="tick"><input type="checkbox" id="here-${id}" data-here="${id}" aria-label="${label} is here" ${here ? 'checked' : ''}></label>
-        <div>${names.has(id) ? `<input class="field" data-name="${id}" value="${esc(p.name)}" placeholder="${label}" aria-label="Name for ${label}" maxlength="30" autocomplete="off" enterkeyhint="next">` : `<b class="field">${label}</b>`}${facts ? `<small>${facts}</small>` : ''}</div>
+        <label class="tick"><input type="checkbox" id="here-${id}" data-here="${id}" aria-label="${t('isHere', { name: label })}" ${here ? 'checked' : ''}></label>
+        <div>${names.has(id) ? `<input class="field" data-name="${id}" value="${esc(p.name)}" placeholder="${label}" aria-label="${t('nameFor', { name: label })}" maxlength="30" autocomplete="off" enterkeyhint="next">` : `<b class="field">${label}</b>`}${facts ? `<small>${facts}</small>` : ''}</div>
       </li>`;
     }).join('')}</ul>
   </div>`;
@@ -469,12 +482,12 @@ function fit() {
   // Moving to a name by keyboard or switch must not leave it behind the fixed bars.
   const bar = (sel) => ($(sel, app)?.offsetHeight ?? 0) + 4;
   document.documentElement.style.scrollPadding = `${bar('.top')}px 0 ${split.matches && stage && !$('.ready') ? 0 : bar('#foot')}px`;
-  if (!stage) return shrink(app);
   const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
   // Phones can enlarge text without telling the page. Measure it, so names grow by the same amount.
   const [plain, enlarged] = $('#probe').children;
   const boost = Math.min(2, Math.max(1, enlarged.offsetWidth / plain.offsetWidth || 1));
   document.documentElement.style.setProperty('--boost', boost);
+  if (!stage) return shrink(app);
   const min = 1.25 * rem * boost * SIZES[store.text];
   const setup = Boolean($('.ready'));
   const used = [...document.querySelectorAll(setup ? '#app .top, .prep, #foot' : split.matches ? '#app .top' : '#app .top, #foot')].reduce((sum, el) => sum + el.offsetHeight, 0);
@@ -489,7 +502,7 @@ function fit() {
   const dir = $('.dir');
   if (dir) {
     const line = split.matches || setup ? 0 : 1.2 * rem * boost;
-    const least = Math.max(setup ? 44 : 48, min * 1.15 + line + 8);
+    const least = Math.max(setup ? 44 : 48, min * 1.22 + line + 7);
     const g = layout(Number(dir.dataset.n), dir.clientWidth, least, min * 7.1, 4);
     const h = Math.max(least, Math.min(space / g.rows, 128));
     const name = Math.max(min, Math.min((h - line) * 0.68, g.width / 6.6, 72));
@@ -526,7 +539,8 @@ const set = (el, vars) => Object.entries(vars).forEach(([k, v]) => el.style.setP
 function shrink(root) {
   const els = [...root.querySelectorAll('[data-fit]')];
   for (const el of els) el.removeAttribute('style');
-  const tight = (list) => list.map((el) => [el, el.clientWidth / el.scrollWidth]).filter(([el]) => el.scrollWidth > el.clientWidth + 1);
+  root.classList.add('fitting');
+  const tight = (list) => list.map((el) => [el, el.clientWidth / el.scrollWidth]).filter(([el]) => el.scrollWidth > el.clientWidth + (el.dataset.fit === 'line' ? 0 : 1));
   const long = tight(els).map(([el]) => el);
   for (const el of long) el.style.fontStretch = '62%';
   const still = tight(long).map(([el, ratio]) => [el, ratio, parseFloat(getComputedStyle(el).fontSize)]);
@@ -536,12 +550,15 @@ function shrink(root) {
       continue;
     }
     el.style.fontSize = `${size * Math.max(ratio * 0.98, 0.72)}px`;
-    if (ratio < 0.72) Object.assign(el.style, { whiteSpace: 'normal', overflowWrap: 'anywhere' });
+    if (ratio < 0.72) el.style.whiteSpace = 'normal';
   }
+  // Wrap between words, or after a hyphen. Cut a word only when it would have to get tiny.
+  for (const [el, ratio] of tight(long)) if (el.style.whiteSpace && ratio < 0.6 && !el.dataset.fit) el.style.overflowWrap = 'anywhere';
   // Padding does not shrink with the text, so one pass can stop a few pixels short.
   for (let pass = 0; pass < 4; pass++) {
     for (const [el, ratio] of tight(long)) el.style.fontSize = `${parseFloat(getComputedStyle(el).fontSize) * ratio * 0.98}px`;
   }
+  root.classList.remove('fitting');
 }
 
 // ---------- Rendering ----------
@@ -558,6 +575,7 @@ function paint(root, html) {
 }
 function render() {
   document.documentElement.dataset.text = store.text;
+  localise();
   const s = session();
   if (s) paint(app, sessionView(s));
   else if (route()[0] === 'history') paint(app, historyView());
@@ -570,6 +588,16 @@ function render() {
   fit();
   stayAwake();
 }
+/** The parts of the page that are not redrawn with each screen. */
+function localise() {
+  document.documentElement.lang = getLang();
+  $('#warning').textContent = t('notSaving');
+  $('#file').setAttribute('aria-label', t('fileLabel'));
+  $('meta[name=description]').content = t('description');
+  const manifest = getLang() === 'fr' ? 'manifest.fr.webmanifest' : 'manifest.webmanifest';
+  const link = $('link[rel=manifest]');
+  if (link.getAttribute('href') !== manifest) link.setAttribute('href', manifest);
+}
 function renderSheet() {
   const s = session();
   const views = { players: () => playersView(s), organise: () => (s ? organiseView(s) : organiseSetupView()), add: addView, group: groupView, import: importView };
@@ -579,7 +607,7 @@ function renderSheet() {
 function showSheet(next) {
   inside = sheetOpen && next !== 'organise' && (page === 'organise' || inside);
   page = next;
-  if (next !== 'group') notice = '';
+  if (next !== 'group') notice = null;
   if (next === 'group') order = alphabetical(store.draft);
   if (next === 'players') {
     // Late regulars are the usual reason to come here, so whoever is missing is on top.
@@ -587,7 +615,7 @@ function showSheet(next) {
     const all = [...s.players.map((p) => ({ ...p, away: !p.active })), ...absent(s).map((p) => ({ ...p, id: `g${p.id}`, away: true }))];
     const names = labels(s);
     const name = (p) => names.get(p.id) ?? p.name;
-    order = all.sort((a, b) => b.away - a.away || collator.compare(name(a), name(b))).map((p) => p.id);
+    order = all.sort((a, b) => b.away - a.away || byName(name(a), name(b))).map((p) => p.id);
   }
   closeSign();
   renderSheet();
@@ -666,13 +694,19 @@ function speak(s) {
   const names = labels(s);
   const say = (id) => names.get(id);
   const round = s.rounds[s.view];
-  const lines = round.matches.map((m, i) => `Court ${i + 1}. ${m.teams.map((t) => t.map(say).join(' and ')).join(', versus ')}.`);
-  if (round.resting.length) lines.push(`Resting: ${round.resting.map(say).join(', ')}.`);
+  const lines = round.matches.map((m, i) => {
+    const [a, b, c, d] = m.teams.flat().map(say);
+    return t(d ? 'spokenDoubles' : 'spokenSingles', { court: i + 1, a, b, c, d });
+  });
+  if (round.resting.length) lines.push(t('spokenResting', { names: round.resting.map(say).join(', ') }));
+  const french = getLang() === 'fr';
+  const voice = french && frenchVoice(synth.getVoices());
   synth.cancel();
   // One utterance per line: some browsers cut long ones short.
   for (const line of lines) {
     const u = new SpeechSynthesisUtterance(line);
-    u.lang = 'en-US';
+    u.lang = french ? voice?.lang.replace('_', '-') ?? 'fr-CA' : 'en-US';
+    if (voice) u.voice = voice;
     u.rate = 0.95;
     synth.speak(u);
   }
@@ -693,7 +727,7 @@ function changeRounds(s, label, change) {
   swapping = null;
   flip = true;
   undo = {
-    label: `Undo ${label}`,
+    label,
     at: Date.now(),
     fresh: true,
     run() {
@@ -742,30 +776,32 @@ const actions = {
   history() { location.hash = 'history'; },
   home() { location.hash = ''; },
   clear() {
-    if (!confirm('Delete all sessions and saved names? This cannot be undone.')) return;
+    if (!confirm(t('confirmDeleteAll'))) return;
     localStorage.removeItem(KEY);
     Object.assign(store, load());
+    if (store.lang) save(); // the language is a setting, not data to delete
     location.hash = '';
   },
 
   new() {
     const s = session();
-    changeRounds(s, `round ${s.rounds.length + 1}`, () => {
+    const round = s.rounds.length + 1;
+    changeRounds(s, () => t('undoRound', { round }), () => {
       s.rounds = [...s.rounds, makeRound(s, s.rounds)];
       s.view = s.rounds.length - 1;
     });
-    announce(`Round ${s.rounds.length} is ready`);
+    announce(t('roundReady', { round }));
     scrollTo(0, 0);
     if (store.autoRead) speak(s);
   },
   reshuffle() {
     const s = session();
     closeSheet();
-    changeRounds(s, 'reshuffle', () => {
+    changeRounds(s, () => t('undoReshuffle'), () => {
       const past = s.rounds.slice(0, -1);
       s.rounds = [...past, makeRound(s, past, s.rounds.at(-1))];
     });
-    announce('Round reshuffled');
+    announce(t('reshuffled'));
     if (store.autoRead) speak(s);
   },
   prev() { goTo(session().view - 1); },
@@ -786,20 +822,30 @@ const actions = {
     renderSheet();
   },
 
+  /** Redraw in the other language. Nothing else changes: the session, ticks, names and a swap in progress stay. */
+  lang(id) {
+    store.lang = id;
+    setLang(id);
+    announce('');
+    if (canSpeak) speechSynthesis.cancel();
+    commit();
+    if (sheetOpen) renderSheet();
+  },
+
   person(id) {
     if (!swapping) return openSign(id);
     const s = session();
-    if (place(s, id)?.next) return announce('They join next round, so they cannot be swapped yet');
+    if (place(s, id)?.next) return announce(t('cannotSwap'));
     if (!swapping.first || swapping.first === id) {
       swapping.first = swapping.first ? null : id;
       return render();
     }
     const other = swapping.first;
     const names = labels(s);
-    changeRounds(s, 'swap', () => {
+    changeRounds(s, () => t('undoSwap'), () => {
       s.rounds = [...s.rounds.slice(0, -1), swapPlayers(s.rounds.at(-1), other, id)];
     });
-    announce(`Swapped ${names.get(other)} and ${names.get(id)}`);
+    announce(t('swapped', { a: names.get(other), b: names.get(id) }));
   },
   closesign() { closeSign(); },
   swap() {
@@ -823,7 +869,7 @@ const actions = {
     forgetUndo();
     closeSheet();
     run();
-    announce('Undone');
+    announce(t('undone'));
   },
 
   organise() { showSheet('organise'); },
@@ -859,7 +905,10 @@ const actions = {
     save();
     if (first) return actions.close(); // straight to the ticks
     showSheet('group');
-    notice = `${added} added${known ? `, ${known} already there` : ''}${over ? `. No room for ${over} more` : ''}`;
+    notice = () => {
+      const result = t(known ? 'addedKnown' : 'added', { n: added, known });
+      return over ? t('noRoom', { result, over }) : result;
+    };
     renderSheet();
   },
   replace() {
@@ -876,10 +925,10 @@ const actions = {
       else addPlayer(d, { name });
     }
     d.pairs = d.pairs.filter((pair) => pair.every((id) => d.players.some((p) => p.id === id)));
-    groupUndo = [{ label: 'Group replaced', whole: true, run: () => Object.assign(d, before) }];
+    groupUndo = [{ label: () => t('groupReplaced'), whole: true, run: () => Object.assign(d, before) }];
     save();
     showSheet('group');
-    notice = 'Group replaced';
+    notice = () => t('groupReplaced');
     renderSheet();
   },
   remove(id) {
@@ -888,25 +937,25 @@ const actions = {
     const pair = d.pairs.find((x) => x.includes(id));
     dropPlayer(d, id);
     if (!hasGroup()) useNumbers();
-    groupUndo.push({ label: `${player.name.trim()} removed`, run() {
+    groupUndo.push({ label: () => t('removed', { name: player.name.trim() }), run() {
       if (!hasGroup()) Object.assign(d, { players: [], pairs: [] });
       d.players.push(player);
       const free = pair?.every((x) => d.players.some((p) => p.id === x) && !d.pairs.flat().includes(x));
       if (free) d.pairs.push(pair);
     } });
-    notice = '';
+    notice = null;
     save();
     renderSheet();
     $('[data-act=regroup]').focus({ preventScroll: true });
   },
   regroup() {
     groupUndo.pop()?.run();
-    notice = groupUndo.length ? '' : 'Undone';
+    notice = groupUndo.length ? null : () => t('undone');
     save();
     renderSheet();
   },
   disband() {
-    if (!confirm('Delete the saved group? Past sessions are kept. This cannot be undone.')) return;
+    if (!confirm(t('confirmDeleteGroup'))) return;
     groupUndo = [];
     useNumbers();
     save();
@@ -918,19 +967,19 @@ const actions = {
     for (const p of session().players) p.gid = group().find((m) => sameName(m.name) === sameName(p.name))?.id;
     save();
     renderSheet();
-    announce('Group saved');
+    announce(t('groupSaved'));
   },
   async copy() {
     const ok = await copyText(groupText());
-    if ($('#done')) $('#done').textContent = ok ? `Copied ${plural(group().length, 'name')}. Paste them into a message or note.` : 'Copying was blocked. Save as a file instead.';
+    if ($('#done')) $('#done').textContent = ok ? t('copied', { n: group().length }) : t('copyBlocked');
   },
   download() {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([groupText()], { type: 'text/plain;charset=utf-8' }));
-    a.download = 'picklematcher-group.txt';
+    a.download = t('fileName');
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-    $('#done').textContent = 'Saved as picklematcher-group.txt. Import it on another phone.';
+    $('#done').textContent = t('fileSaved', { file: a.download });
   },
   unpair(i) {
     owner().pairs.splice(Number(i), 1);
@@ -940,7 +989,7 @@ const actions = {
 };
 
 const groupText = () => {
-  const names = group().map((p) => p.name.trim()).sort(collator.compare);
+  const names = group().map((p) => p.name.trim()).sort(byName);
   return `${names.join('\n')}\n`;
 };
 async function copyText(text) {
@@ -948,11 +997,11 @@ async function copyText(text) {
     await navigator.clipboard.writeText(text);
     return true;
   } catch { // older browsers, or no permission
-    const t = Object.assign(document.createElement('textarea'), { value: text });
-    sheet.append(t);
-    t.select();
+    const box = Object.assign(document.createElement('textarea'), { value: text });
+    sheet.append(box);
+    box.select();
     const ok = document.execCommand('copy');
-    t.remove();
+    box.remove();
     return ok;
   }
 }
@@ -968,10 +1017,10 @@ function tickEveryone(here) {
  */
 function addPerson(o, name, keep) {
   const k = sameName(name);
-  if (!k) return 'Type a name first.';
+  if (!k) return t('typeFirst');
   const listed = o.players.find((p) => sameName(p.name) === k);
-  if (listed?.active) return `${listed.name.trim()} is already here. Add an initial to tell them apart.`;
-  if (!listed && o.players.length >= MAX_PLAYERS) return `The list is full at ${MAX_PLAYERS} players.`;
+  if (listed?.active) return t('alreadyHere', { name: listed.name.trim() });
+  if (!listed && o.players.length >= MAX_PLAYERS) return t('listFull', { max: MAX_PLAYERS });
   const others = active(o);
   const p = listed ?? addPlayer(o, { name });
   if (!o.rounds) {
@@ -1071,28 +1120,28 @@ async function readFile(input) {
   if (page !== 'import' || !sheetOpen) showSheet('import');
   $('#paste').value = names.join('\n'); // shown before it is saved
   refreshImport();
-  if (!names.length) $('#found').textContent = 'No names found in that file. It should have one name per line.';
+  if (!names.length) $('#found').textContent = t('noNames');
 }
 document.addEventListener('focusin', (e) => {
   if (e.target.dataset.name) nameBefore = e.target.value;
 });
 document.addEventListener('focusin', (e) => e.target.matches('[data-count]') && e.target.select());
 document.addEventListener('change', (e) => {
-  const t = e.target;
-  if (t.matches('[data-count]')) setNumber(t.id, t.value);
-  else if (t.name === 'mode') {
-    store.draft.mode = t.value;
+  const el = e.target;
+  if (el.matches('[data-count]')) setNumber(el.id, el.value);
+  else if (el.name === 'mode') {
+    store.draft.mode = el.value;
     commit();
-    $(`input[value="${t.value}"]`).focus();
-  } else if (t.id === 'file') readFile(t);
-  else if (t.dataset.name && !session() && !t.value.trim()) {
+    $(`input[value="${el.value}"]`).focus();
+  } else if (el.id === 'file') readFile(el);
+  else if (el.dataset.name && !session() && !el.value.trim()) {
     // A saved name cannot be blank: remove is a separate, undoable step.
-    t.value = nameBefore;
-    owner().players.find((p) => p.id === t.dataset.name).name = nameBefore;
+    el.value = nameBefore;
+    owner().players.find((p) => p.id === el.dataset.name).name = nameBefore;
     save();
-  } else if (t.dataset.here) setHere(t.dataset.here, t.checked);
-  else if (t.dataset.pref) {
-    store[t.dataset.pref] = t.checked;
+  } else if (el.dataset.here) setHere(el.dataset.here, el.checked);
+  else if (el.dataset.pref) {
+    store[el.dataset.pref] = el.checked;
     save();
     stayAwake();
   }
@@ -1110,6 +1159,9 @@ document.addEventListener('keydown', (e) => {
   if (e.target.matches('[data-count]')) e.target.blur();
   if (e.target.dataset.name) (e.target.closest('li').nextElementSibling?.querySelector('input') ?? $('.addrow input')).focus();
 });
+// The browser words these in its own language, which may not be the one chosen here.
+document.addEventListener('invalid', (e) => e.target.setCustomValidity(t(e.target.matches('select') ? 'chooseOne' : 'fillIn')), true);
+for (const type of ['input', 'change']) document.addEventListener(type, (e) => e.target.setCustomValidity?.(''), true);
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const o = owner();
@@ -1124,7 +1176,7 @@ document.addEventListener('submit', (e) => {
       return $('#new-name').focus();
     }
     actions.close();
-    announce(`${name} added`);
+    announce(t('personAdded', { name }));
     $('[data-act=add]').focus({ preventScroll: true });
   } else if (form === 'member') {
     if (!name) return;
@@ -1134,8 +1186,8 @@ document.addEventListener('submit', (e) => {
     const listed = o.players.find((p) => sameName(p.name) === sameName(name));
     if (!added && listed?.guest) { // here just for today until now
       delete listed.guest;
-      notice = '';
-    } else notice = added ? '' : over ? `The list is full at ${MAX_PLAYERS} players` : `${name} is already in the group`;
+      notice = null;
+    } else notice = added ? null : () => (over ? t('listFullNotice', { max: MAX_PLAYERS }) : t('alreadyInGroup', { name }));
     save();
     renderSheet();
     $('.addrow input').focus();
@@ -1196,4 +1248,5 @@ addEventListener('hashchange', () => {
 });
 
 render();
+if (canSpeak) speechSynthesis.getVoices(); // the list arrives late, so ask before it is needed
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

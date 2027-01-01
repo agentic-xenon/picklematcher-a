@@ -190,7 +190,8 @@ textarea.field { min-height: 9em; margin: 8px 0; resize: vertical; }
 .addrow, .pick { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px 0 8px; }
 .addrow .field { flex: 1 1 calc(11rem * var(--boost, 1)); width: auto; }
 .pick .field { flex: 1 1 calc(8.5rem * var(--boost, 1)); width: auto; }
-.addrow .go { flex: 0 1 auto; }
+.addrow .field { padding-inline: 8px; }
+.addrow .go { flex: 0 1 auto; padding-inline: 12px; }
 .addrow.two .field { flex-basis: 100%; }
 .addrow.two .go { flex: 1 1 auto; }
 summary { min-height: 52px; padding: 14px 0; font-weight: 700; font-size: 1.125rem; font-stretch: 88%; cursor: pointer; border-bottom: 1px solid var(--rule); }
